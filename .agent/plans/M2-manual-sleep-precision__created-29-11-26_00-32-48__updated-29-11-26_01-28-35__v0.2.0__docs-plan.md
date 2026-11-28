@@ -1,11 +1,11 @@
 ---
 title: 'Phisys — M2. Точная разница недельных медиан для Manual sleep_duration'
 created: '29-11-26 00-32-48'
-updated: '29-11-26 00-44-14'
+updated: '29-11-26 01-28-35'
 timezone: Europe/Moscow
-version: '0.1.0'
-commit: 'docs(plan): specify exact manual sleep evidence'
-status: draft
+version: '0.2.0'
+commit: 'docs(plan): record exact Manual sleep implementation'
+status: complete
 base: '1eeee613de434a6cd79948cd29542222d8c7c6c5'
 ---
 
@@ -17,9 +17,9 @@ base: '1eeee613de434a6cd79948cd29542222d8c7c6c5'
 
 ## 2. Status / Authorization
 
-Владелец утвердил техническое правило `|D1| ≥ 1800 с` при доказанной точности конкретной ревизии. Для текущей работы разрешён implementation ExecPlan. Проектирование схемы A ниже — рекомендация для утверждения перед изменением Canonical quantity и прав БД. Реализация, отправка PR, merge и deploy относятся к последующим действиям. Политика положительного продвижения и Step 14 остаются отдельными решениями.
+Владелец утвердил вариант A, реализацию по плану v0.1.0 и отдельный draft PR. Разрешены запись, проверка, отзыв и внутреннее evidence для точной включённой границы 1800 секунд. Результат Meaningfulness — `held`. Включение реального режима требует подтверждённой единицы и шага для этого режима. Положительное продвижение, Step 14, merge и deploy требуют отдельного решения.
 
-База плана — `ipastin/phisys`, `main` на `1eeee613de434a6cd79948cd29542222d8c7c6c5` после [PR #18](https://github.com/ipastin/phisys/pull/18). Ветка документа — `codex/m2-manual-sleep-precision-plan`. Рабочий каталог для команд ниже — корень репозитория.
+База — `1eeee613de434a6cd79948cd29542222d8c7c6c5`, [PR #18](https://github.com/ipastin/phisys/pull/18) и успешный [CI #93](https://github.com/ipastin/phisys/actions/runs/46179332641). Ветка реализации — `codex/m2-manual-sleep-precision`, [draft PR #21](https://github.com/ipastin/phisys/pull/21). Исходный ExecPlan v0.1.0 — commit `de045fb4c0da93643766e53bf1931a87cb489780` на этой базе. Команды выполняются из корня репозитория.
 
 ## 3. Context / Sources
 
@@ -52,7 +52,7 @@ Slice охватывает новый явный Manual-ввод в часах, 
 | После подтверждения | Существующий append-only `health.sleep_verification_event` удерживает снимок supports и непрозрачный digest. По ключу события однозначно определяется подтверждённое поколение. | Неизменяемая строка `(person_id, fact_id, from_revision)` со снимком и FK на audit. Вставляется в той же транзакции. Текущее поколение всё равно нужно сверить. |
 | Цена                | Меняется контракт quantity только для Manual sleep. Нужны защита входа, учёт точности в dedup и узкий доступ к живому подтверждению.                                            | Проще независимо версионировать историю при нескольких видах аттестации. Появляются новые записи, FK, политики FORCE RLS и пути восстановления.                 |
 
-**Рекомендация — A.** Для одного Manual metric есть и нужный Canonical объект, и история решений. Причина небольшой миграции в A — действующий hash preview включает закрытые `issuer/subject` и состояние **до** confirm. Reader не может воспроизвести его по одним числам и флагу `user_verified`. Отдельный digest от разрешённых данных даёт проверяемую связь без открытия actor или Raw payload.
+**Владелец выбрал A.** Для одного Manual metric есть и нужный Canonical объект, и история решений. Причина небольшой миграции в A — действующий hash preview включает закрытые `issuer/subject` и состояние **до** confirm. Reader не может воспроизвести его по одним числам и флагу `user_verified`. Отдельный digest от разрешённых данных даёт проверяемую связь без открытия actor или Raw payload.
 
 ## 6. Files and dependencies
 
@@ -63,6 +63,8 @@ Slice охватывает новый явный Manual-ввод в часах, 
 | Схема и verification    | Новые `packages/database/migrations/0004_up.sql` и `0004_down.sql`, [порядок и sentinels](../../packages/database/src/migrate.ts), [service и preview](../../packages/database/src/sleep-verification.ts), [экспорты database](../../packages/database/src/index.ts), [DB migration tests](../../packages/database/test/integration.test.ts). Роли и три предыдущие миграции — исходные контракты.              |
 | Reader и Meaningfulness | [SleepFactRow / activeSleepSupports](../../packages/database/src/analytics.ts), [Step 12.1, A13 и Meaningfulness](../../packages/analytics/src/index.ts), [pure/runtime tests](../../packages/analytics/test/meaningfulness.test.ts), [DB acceptance через Manual write](../../packages/analytics/test/integration.test.ts), [standalone diff regressions](../../packages/analytics/test/metric-state.test.ts). |
 | Связность и CI          | [Architecture rules](../../packages/architecture-guardrails/src/rules.ts), [scripts](../../package.json), [CI](../../.github/workflows/ci.yml). Новые прямые imports общих функций объявить в `packages/analytics/package.json` и, при использовании их verifier, в `packages/database/package.json`, обновить `pnpm-lock.yaml`. Сохранить направление зависимостей к `health-core`.                            |
+
+Реализация A использует [парсер и точные дроби](../../packages/health-core/src/sleep-precision.ts), [проверку состава и digest](../../packages/database/src/sleep-precision.ts), [прямую миграцию](../../packages/database/migrations/0004_up.sql) и [обратную миграцию](../../packages/database/migrations/0004_down.sql). [Тесты проекции](../../packages/health-core/test/sleep-precision.test.ts) проверяют обе стороны коллизии и ties-to-even. [Тесты mixed-support preview](../../packages/database/test/sleep-precision.test.ts) фиксируют поведение при расхождении числовых проекций в один ULP.
 
 Порядок реализации следует потоку данных — типы и доверенный захват → ingestion и хранение → verification/audit → чтение и pure evaluation → DB regressions и CI. Каждый следующий участок использует проверяемый результат предыдущего.
 
@@ -116,24 +118,27 @@ Slice охватывает новый явный Manual-ввод в часах, 
 
 - [x] 29-11-26 00-32-48 MSK · Сверены origin/main и merge PR #18, прочитаны source packs, текущие контракты и тесты. Выбрана рекомендуемая архитектура A.
 - [x] 29-11-26 00-44-14 MSK · Подготовлен этот draft с матрицей DB acceptance и oracle для границы величины.
-- [ ] Реализация этапов 1–5. Для начала требуется решение владельца по реализации схемы A или B. Семантика 1800 секунд уже утверждена.
-- [ ] Disposable DB, unit/architecture, exact-head CI и отдельное owner review результата.
+- [x] 29-11-26 01-06-50 MSK · Владелец утвердил A. Актуальный main и CI базы перепроверены. Реализованы capture, dedup, migration 0004, preview/confirm, один reader, сравнение точных медиан и отдельное направление относительно baseline.
+- [x] 29-11-26 01-14-28 MSK · На свежем PostgreSQL 16.10 прошли 61 DB-тест, включая 36 analytics DB. Проверены 126 unit-тестов, 19 architecture-тестов, TypeScript, форматирование, lint и сборка.
+- [x] 29-11-26 01-15-31 MSK · Код и synthetic fixtures зафиксированы на `0b2d4f25f8dc6af3e57ce55da1e66f1093d38264`.
+- [x] 29-11-26 01-28-35 MSK · [CI #94](https://github.com/ipastin/phisys/actions/runs/46196670015) завершён успешно на точном implementation SHA. Создан draft PR #21.
+- [ ] Независимое owner review опубликованного head — отдельное решение после handoff.
 
 ## 10. Decision log
 
 | Дата MSK | Решение                                                                                                                                   | Статус и основание                                                                                                                          |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | 29-11-26 | Включённая граница `±1800 с`, доказательство для конкретной Manual revision, возвраты отдельно, `held`.                                   | Утверждено владельцем в задаче о контракте. Оба знака и дробная часть сохраняются.                                                          |
-| 29-11-26 | Предложена A с существующим audit. B остаётся вариантом при необходимости отдельной истории нескольких типов аттестации.                  | `needs_review` для будущего изменения Canonical quantity и RLS. Trade-offs приведены в §5.                                                  |
+| 29-11-26 | Утверждена A с существующим audit. B рассмотрен для отдельной истории нескольких типов аттестации.                                        | Утверждено владельцем для этого slice. Trade-offs приведены в §5.                                                                           |
 | 29-11-26 | Первое точное сравнение требует evidence для всех 14 входов. Восстановление только предполагаемой медианной строки из `Number` исключено. | Консервативный вариант реализации. Из двух строк с одинаковым `Number` неизвестный точный порядок может поменять четвёртое значение недели. |
 | 29-11-26 | Первая версия принимает новый явный ввод. Архивный импорт допустим только с независимым, привязанным к старому capture доказательством.   | На этой базе источника таких архивных данных не установлено. Новый ввод владельца создаёт новую ревизию и действует с нового подтверждения. |
 
 ## 11. Surprises / Open questions
 
 - `sameCanonicalValue` допускает разницу в пределах `Number.EPSILON × scale`. Ранняя ветка duplicate действительно добавляет Raw provenance. Её нужно развести с exact identity **до** решения о duplicate.
-- Текущий analytics reader не получает `verification_revision`. Счётчик в сочетании с audit нужен даже после возврата к прежнему набору supports. Совпадение `user_verified`, числа или timestamp не различает эти поколения.
+- На исходном main reader не получал `verification_revision`. В реализации 0004 reader сверяет поколение в текущей транзакции. Счётчик в сочетании с audit нужен даже после возврата к прежнему набору supports. Совпадение `user_verified`, числа или timestamp не различает эти поколения.
 - Если впоследствии появится архивный источник, должны быть известны исходная единица, профиль сетки, алгоритм округления и принадлежность записи прежней ревизии. При восстановлении из `Number` использовать точный интервал прообраза binary64 с правилом ties-to-even. Допустим ровно один отсчёт сетки. Для `8.5 h` сетка в одну секунду даёт `30600 с`, сетка в пикосекунду — семь возможных отсчётов. До привязанного источника и нового preview/confirm сохранять `unavailable`.
-- Отдельного решения требуют размещение полей и активация реальных профилей захвата. Значения synthetic stress-профилей не объявляются точностью устройств или ранее введённых записей. Положительное продвижение не следует из результата `at_or_above`.
+- Авторитетного реального профиля с доказанной дискретностью на этой базе нет. Штатный writer по умолчанию получает пустую конфигурацию. Для тестовых профилей используется та же фабрика. Значения synthetic stress-профилей не объявляются точностью устройств или ранее введённых записей. Положительное продвижение не следует из результата `at_or_above`.
 
 ## 12. Recovery / Idempotence
 
@@ -143,14 +148,22 @@ Slice охватывает новый явный Manual-ввод в часах, 
 
 ## 13. Outcomes / Retrospective
 
-Все записи ниже относятся к корню репозитория и базе `1eeee613de434a6cd79948cd29542222d8c7c6c5`. Для проверок документа рассматривается эта база плюс единственный файл ExecPlan. Ссылку на локальный commit документа передать в handoff.
+Команды выполнялись из корня репозитория. База — `1eeee613de434a6cd79948cd29542222d8c7c6c5`. Первые три строки фиксируют исходный план v0.1.0. Проверки реализации относятся к `0b2d4f25f8dc6af3e57ce55da1e66f1093d38264`. Локальное окружение использовало Node 24.17.0, pnpm 12.13.0 и PostgreSQL 16.10. В CI закреплены Node 24.22.0 и PostgreSQL 16.
 
-| Когда, MSK        | Проверка                                                                                                       | Результат и evidence                                                                                                                                                                                                      |
-| ----------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 29-11-26 00-32-48 | GitHub main, `git fetch --no-tags origin main`, `git rev-parse origin/main FETCH_HEAD`, base workflow          | `pass` · Оба ref указывают на базу. В [post-merge CI #93](https://github.com/ipastin/phisys/actions/runs/46179332641) job `validate` завершён успешно на merge commit PR #18.                                             |
-| 29-11-26 00-44-14 | Source review и независимый целочисленный oracle для входов §8                                                 | `pass` · Python `fractions.Fraction` и `statistics.median` проверили обе binary64-коллизии, дробные секунды с обоими знаками, четыре положения относительно baseline и 1 / 7 прообразов сетки. Это проверка входов плана. |
-| 29-11-26 00-44-14 | Имя/метаданные, относительные ссылки, 13 разделов, локальный Markdown format, `git diff --check` и состав diff | `pass` · 13 разделов, 36 относительных ссылок на файлы базы. Проверены metadata/имя, Markdown-таблицы, `prettier --check` и `git diff --cached --check`. В diff только ExecPlan.                                          |
-| —                 | Этапы 1–5, проверки product code, DB acceptance, exact-head CI нового кода                                     | `not_run` · Реализация ещё не выполнялась. Доказательства будущих этапов записываются сюда по мере выполнения.                                                                                                            |
-| —                 | Выбор хранения и включение реального capture profile                                                           | `needs_review` · Владелец может принять рекомендацию A либо выбрать B до изменений схемы.                                                                                                                                 |
+| Когда, MSK        | Проверка                                                                                                                                      | Результат и evidence                                                                                                                                                                                                                                                                                |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 29-11-26 00-32-48 | GitHub main, `git fetch --no-tags origin main`, `git rev-parse origin/main FETCH_HEAD`, base workflow                                         | `pass` · Оба ref указывают на базу. В [post-merge CI #93](https://github.com/ipastin/phisys/actions/runs/46179332641) job `validate` завершён успешно на merge commit PR #18.                                                                                                                       |
+| 29-11-26 00-44-14 | Source review и независимый целочисленный oracle для входов §8                                                                                | `pass` · Python `fractions.Fraction` и `statistics.median` проверили обе binary64-коллизии, дробные секунды с обоими знаками, четыре положения относительно baseline и 1 / 7 прообразов сетки. Это проверка входов плана.                                                                           |
+| 29-11-26 00-44-14 | Имя/метаданные, относительные ссылки, 13 разделов, локальный Markdown format, `git diff --check` и состав diff                                | `pass` · 13 разделов, 36 относительных ссылок на файлы базы. Проверены metadata/имя, Markdown-таблицы, `prettier --check` и `git diff --cached --check`. В diff только ExecPlan.                                                                                                                    |
+| 29-11-26 01-14-28 | `pnpm install --offline --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm build`, `pnpm test`, `git diff --check` | `pass` · 126 unit-тестов (110 analytics) и 19 architecture-тестов.                                                                                                                                                                                                                                  |
+| 29-11-26 01-14-28 | `M1_DISPOSABLE_DB=1 DATABASE_URL=<disposable> pnpm test:db`                                                                                   | `pass` · 5 database, 15 ingestion, 5 connectors и 36 analytics. Проверены обе коллизии binary64, шесть граничных значений в часах, два возврата, пересечение и попадание ровно в baseline.                                                                                                          |
+| 29-11-26 01-14-28 | Один person-scoped SQL SELECT, роли, audit, поколения и конкурентный confirm                                                                  | `pass` · Trace реального клиента содержит BEGIN READ ONLY, роль, person, один SELECT с датами и COMMIT. Два других соединения ставились в очередь на блокировку факта. Старый confirm получил stale_revision после изменения support. Защита 0004_down воспроизведена под владельцем без BYPASSRLS. |
+| 29-11-26 01-14-28 | `pnpm audit --audit-level high`                                                                                                               | `pass` · Registry сообщил один moderate для minimatch, [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249). High и critical — 0. Lockfile добавляет только внутренние workspace links.                                                                                         |
+| 29-11-26 01-28-35 | Сравнение проекции ticks с независимым Python Fraction                                                                                        | `pass` · 600 из 600 synthetic ограниченных положительных дробей и нулей совпали с binary64 побитово. Отдельные unit cases проверяют округление ties-to-even.                                                                                                                                        |
+| 29-11-26 01-28-35 | GitHub Actions в draft PR #21                                                                                                                 | `pass` · [CI #94](https://github.com/ipastin/phisys/actions/runs/46196670015), workflow MyPhisys validation на implementation SHA `0b2d4f25f8dc6af3e57ce55da1e66f1093d38264`. Финальный docs-only head имеет собственный run в Checks PR.                                                           |
+| —                 | Реальная Auth-сессия, production capture, production DB, Step 14                                                                              | `not_run` · Все fixtures synthetic. Для первого реального профиля нужны единица и доказанный шаг конкретного режима.                                                                                                                                                                                |
+| —                 | Положительное продвижение и owner review                                                                                                      | `needs_review` · Внутренние результаты остаются held.                                                                                                                                                                                                                                               |
 
-Результат этой задачи — план реализации с воспроизводимыми входами и наблюдаемыми исходами. Следующий шаг — решение по хранению и отдельная команда на реализацию ограниченного slice.
+Для Manual write используется `createManualSleepWriter(pool, profile)`. Числовой ввод доступен через `manualRecords`. Точная исходная запись воспроизводима из профиля и значения каждого Raw. Событие `manual-sleep-verification-exact-v1` относится к поколению r и действительно при текущем r+1. После отзыва или изменения support чтение перестаёт подтверждать старое поколение. У смешанной Manual записи допустимый числовой результат сохраняется. После удаления Number-only support валидный точный support снова можно подтвердить.
+
+Подтверждённые окна дают внутренние `magnitude` и `baselineDirection` с раздельными fingerprints в составе partial Meaningfulness. Наличие точного изменения на 1800 секунд сохраняет `held`. Первый реальный capture profile и положительная policy требуют отдельных доказательств и решения владельца. Следующий шаг — независимое read-only review на итоговом head [PR #21](https://github.com/ipastin/phisys/pull/21). Полный SHA после изменения этого документа и соответствующий workflow run фиксируются в описании PR и в его [Checks](https://github.com/ipastin/phisys/pull/21/checks).
