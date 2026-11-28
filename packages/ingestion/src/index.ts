@@ -7,14 +7,30 @@ import {
   type PoolClient,
 } from '@myphisys/database';
 import {
+  captureManualSleep,
+  compareExact,
+  decodeSleepCapture,
   DomainError,
+  exactSleepSeconds,
   validateCanonical,
+  validateSleepCaptureProfile,
   validateTemporal,
   type CanonicalInput,
   type FactKind,
   type FactValue,
+  type Quantity,
+  type SleepCaptureProfile,
+  type SleepOriginal,
+  type SleepSupportCapture,
   type TemporalValue,
 } from '@myphisys/health-core';
+
+export type { SleepCaptureProfile, SleepOriginal };
+
+type ManualSleepEnvelope = {
+  mode: SleepCaptureProfile['mode'];
+  original: SleepOriginal;
+};
 
 export type SourceRecord = {
   personId: string;
@@ -29,6 +45,9 @@ export type SourceRecord = {
     kind?: FactKind;
     value?: FactValue;
     effective?: TemporalValue;
+    manualSleepCapture?: ManualSleepEnvelope & {
+      profile?: SleepCaptureProfile;
+    };
   };
 };
 
@@ -51,16 +70,40 @@ export type QuarantineReason =
 
 type Row = Record<string, unknown>;
 
-function hash(record: SourceRecord): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify(record, (_, value: unknown) =>
-        value && typeof value === 'object' && !Array.isArray(value)
-          ? Object.fromEntries(Object.entries(value).sort())
-          : value,
-      ),
+const manualSleepInputFields = new Set([
+  'captureMode',
+  'precisionDigest',
+  'ticksText',
+  'valueText',
+]);
+
+function hasReservedSleepFields(value: unknown, manualSleep: boolean): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Object.keys(value).some(
+      (key) =>
+        key === 'manualSleepCapture' ||
+        key === 'manualSleepCaptures' ||
+        (manualSleep && manualSleepInputFields.has(key)),
     )
-    .digest('hex');
+  );
+}
+
+function hash(record: SourceRecord, trustedCapture: boolean): string {
+  return (
+    createHash('sha256')
+      // Keep replay of serialized Raw distinct from a call through the trusted writer.
+      .update(trustedCapture ? 'manual-sleep-capture-v1\0' : '')
+      .update(
+        JSON.stringify(record, (_, value: unknown) =>
+          value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).sort())
+            : value,
+        ),
+      )
+      .digest('hex')
+  );
 }
 
 function defaultEventKey(record: SourceRecord): string {
@@ -96,10 +139,14 @@ async function liveSupport(
   factId: string,
   recordId: string,
   ignoreTombstoneId: string | null = null,
-): Promise<{ same: boolean; other: boolean }> {
-  const support = await db.query(
-    `SELECT COALESCE(bool_or(r.record_id=$3), false) AS same,
-            COALESCE(bool_or(r.record_id<>$3), false) AS other
+): Promise<{
+  same: boolean;
+  other: boolean;
+  all: Set<string>;
+  remaining: Set<string>;
+}> {
+  const support = await db.query<{ id: string; same: boolean }>(
+    `SELECT r.id, r.record_id=$3 AS same
      FROM health.provenance p
      JOIN source.raw_record r ON r.id=p.raw_id AND r.person_id=p.person_id
      WHERE p.person_id=$1 AND p.fact_id=$2
@@ -114,8 +161,12 @@ async function liveSupport(
     [personId, factId, recordId, ignoreTombstoneId],
   );
   return {
-    same: support.rows[0]?.same === true,
-    other: support.rows[0]?.other === true,
+    same: support.rows.some((row) => row.same),
+    other: support.rows.some((row) => !row.same),
+    all: new Set(support.rows.map((row) => row.id)),
+    remaining: new Set(
+      support.rows.filter((row) => !row.same).map((row) => row.id),
+    ),
   };
 }
 
@@ -123,14 +174,61 @@ async function markManualSleepSupportChanged(
   db: PoolClient,
   personId: string,
   factId: string,
+  value: Quantity | null,
 ) {
   await db.query(
     `UPDATE health.fact
-     SET verification_revision=verification_revision+1,
+     SET value=COALESCE($3::jsonb, value),
+         verification_revision=verification_revision+1,
          verification=CASE WHEN verification='user_verified' THEN 'unverified' ELSE verification END
      WHERE person_id=$1 AND id=$2 AND concept_id='sleep_duration' AND epistemic='user_reported'`,
-    [personId, factId],
+    [personId, factId, value ? JSON.stringify(value) : null],
   );
+}
+
+function sleepCaptures(value: unknown): SleepSupportCapture[] {
+  const quantity = value as Partial<Quantity> | null;
+  if (
+    quantity?.kind !== 'quantity' ||
+    !Array.isArray(quantity.manualSleepCaptures)
+  )
+    return [];
+  return quantity.manualSleepCaptures.filter(
+    (entry) =>
+      typeof entry?.rawId === 'string' &&
+      decodeSleepCapture(entry.capture) !== undefined,
+  );
+}
+
+function updateCaptures(
+  value: unknown,
+  captures: SleepSupportCapture[],
+  remainingCount?: number,
+): Quantity | null {
+  const quantity = value as Quantity;
+  if (!captures.length) {
+    if (!quantity.manualSleepCaptures) return null;
+    const result = { ...quantity };
+    delete result.manualSleepCaptures;
+    return result;
+  }
+  const updated = { ...quantity, manualSleepCaptures: captures };
+  // Keep the existing Number until every live support can supply its replacement.
+  if (new Set(captures.map(({ rawId }) => rawId)).size === remainingCount) {
+    const { capture } = captures[0]!;
+    const seconds = exactSleepSeconds(capture);
+    if (
+      captures.every(
+        (entry) =>
+          compareExact(exactSleepSeconds(entry.capture), seconds) === 0,
+      )
+    ) {
+      const { hours } = captureManualSleep(capture.profile, capture.original);
+      updated.originalValue = hours;
+      updated.canonicalValue = hours;
+    }
+  }
+  return updated;
 }
 
 async function emit(
@@ -160,9 +258,96 @@ async function quarantine(
   return { state: 'quarantined', rawId, reason };
 }
 
-export async function ingest(
+export function createManualSleepIngestor(
+  pool: Pool,
+  profile?: SleepCaptureProfile,
+): (record: SourceRecord, original: SleepOriginal) => Promise<IngestionResult> {
+  const configured =
+    profile === undefined ? undefined : validateSleepCaptureProfile(profile);
+
+  return async (record, original) => {
+    const envelope = record.payload.manualSleepCapture;
+    if (
+      !configured ||
+      !envelope ||
+      envelope.mode !== configured.mode ||
+      !isDeepStrictEqual(envelope.original, original) ||
+      record.connectorId !== 'manual' ||
+      record.operation !== 'upsert' ||
+      record.payload.conceptId !== 'sleep_duration' ||
+      record.payload.kind !== 'observation' ||
+      record.payload.effective?.kind !== 'local_date'
+    )
+      throw new DomainError(
+        'invalid_value',
+        'A configured Manual sleep capture is required',
+      );
+    const field =
+      configured.mode === 'decimal_hours' ? 'valueText' : 'ticksText';
+    const text = original?.[field];
+    if (
+      typeof text !== 'string' ||
+      Object.keys(original).length !== 1 ||
+      text.length > configured.maxDigits + (field === 'valueText' ? 1 : 0) ||
+      [
+        text,
+        record.externalRecordId,
+        record.recordedAt,
+        record.eventKey ?? '',
+        record.payload.effective.value,
+      ].some(
+        (value) =>
+          typeof value !== 'string' ||
+          value.includes('\0') ||
+          !value.isWellFormed(),
+      )
+    )
+      throw new DomainError(
+        'invalid_value',
+        'Manual sleep input contains an invalid string',
+      );
+    const captured: SleepOriginal =
+      field === 'valueText' ? { valueText: text } : { ticksText: text };
+    const raw: SourceRecord = {
+      personId: record.personId,
+      connectorId: 'manual',
+      externalRecordId: record.externalRecordId,
+      version: record.version,
+      operation: 'upsert',
+      recordedAt: record.recordedAt,
+      ...(record.eventKey !== undefined ? { eventKey: record.eventKey } : {}),
+      payload: {
+        conceptId: 'sleep_duration',
+        kind: 'observation',
+        effective: {
+          kind: 'local_date',
+          value: record.payload.effective.value,
+        },
+        manualSleepCapture: {
+          mode: configured.mode,
+          original: captured,
+          profile: configured,
+        },
+      },
+    };
+    return ingestRecord(pool, raw, {
+      profile: configured,
+      original: captured,
+    });
+  };
+}
+
+export function ingest(
   pool: Pool,
   record: SourceRecord,
+): Promise<IngestionResult> {
+  return ingestRecord(pool, record);
+}
+
+async function ingestRecord(
+  pool: Pool,
+  record: SourceRecord,
+  trustedCapture?: { profile: SleepCaptureProfile; original: SleepOriginal },
 ): Promise<IngestionResult> {
   if (
     !record.connectorId ||
@@ -210,7 +395,7 @@ export async function ingest(
       "SELECT id, version, content_hash, payload->>'eventKey' AS prior_event_key FROM source.raw_record WHERE person_id=$1 AND record_id=$2 ORDER BY version DESC, ingested_at DESC",
       [record.personId, recordId],
     );
-    const contentHash = hash(record);
+    const contentHash = hash(record, Boolean(trustedCapture));
     const exact = prior.rows.find(
       (row) =>
         row.version === record.version && row.content_hash === contentHash,
@@ -270,6 +455,17 @@ export async function ingest(
       return quarantine(db, record.personId, rawId, 'invalid_operation');
     if (!validRecordedAt)
       return quarantine(db, record.personId, rawId, 'invalid_time');
+    if (
+      !trustedCapture &&
+      [record, record.payload, record.payload?.value].some((value) =>
+        hasReservedSleepFields(
+          value,
+          record.connectorId === 'manual' &&
+            record.payload?.conceptId === 'sleep_duration',
+        ),
+      )
+    )
+      return quarantine(db, record.personId, rawId, 'malformed_payload');
 
     const eventKey = record.eventKey ?? defaultEventKey(record);
     const first = prior.rows.at(-1);
@@ -282,7 +478,7 @@ export async function ingest(
       `${record.personId}:event:${eventKey}`,
     ]);
     const current = await db.query<Row>(
-      'SELECT id, concept_id, kind, value, effective FROM health.fact WHERE person_id=$1 AND event_key=$2 AND state=$3 FOR UPDATE',
+      'SELECT id, concept_id, kind, value, effective, epistemic FROM health.fact WHERE person_id=$1 AND event_key=$2 AND state=$3 FOR UPDATE',
       [record.personId, eventKey, 'current'],
     );
     const fact = current.rows[0];
@@ -310,7 +506,15 @@ export async function ingest(
             fact.id,
           );
         } else if (support.same && fact.concept_id === 'sleep_duration') {
-          await markManualSleepSupportChanged(db, record.personId, fact.id);
+          const captures = sleepCaptures(fact.value).filter(({ rawId }) =>
+            support.remaining.has(rawId),
+          );
+          await markManualSleepSupportChanged(
+            db,
+            record.personId,
+            fact.id,
+            updateCaptures(fact.value, captures, support.remaining.size),
+          );
         }
       }
       return { state: 'imported', rawId };
@@ -318,12 +522,33 @@ export async function ingest(
 
     let input: CanonicalInput;
     try {
+      let value = structuredClone(record.payload.value) as FactValue;
+      if (trustedCapture) {
+        let result: ReturnType<typeof captureManualSleep>;
+        try {
+          result = captureManualSleep(
+            trustedCapture.profile,
+            trustedCapture.original,
+          );
+        } catch (error) {
+          if (error instanceof TypeError || error instanceof RangeError)
+            throw new DomainError('invalid_value', error.message);
+          throw error;
+        }
+        const { capture, hours } = result;
+        value = {
+          kind: 'quantity',
+          originalValue: hours,
+          originalUnit: 'h',
+          manualSleepCaptures: [{ rawId, capture }],
+        };
+      }
       input = validateCanonical({
         personId: record.personId,
         provenanceRawId: rawId,
         conceptId: record.payload.conceptId ?? '',
         kind: record.payload.kind ?? 'observation',
-        value: structuredClone(record.payload.value) as FactValue,
+        value,
         effective: structuredClone(record.payload.effective) as TemporalValue,
         recordedAt: record.recordedAt,
         epistemic:
@@ -342,9 +567,42 @@ export async function ingest(
     }
 
     if (fact && typeof fact.id === 'string') {
+      const sleep =
+        fact.concept_id === 'sleep_duration' &&
+        input.conceptId === 'sleep_duration';
+      let support = sleep
+        ? await liveSupport(db, record.personId, fact.id, recordId)
+        : undefined;
+      const captures = sleepCaptures(fact.value).filter(({ rawId }) =>
+        support?.all.has(rawId),
+      );
+      const incoming =
+        input.value.kind === 'quantity'
+          ? input.value.manualSleepCaptures?.[0]
+          : undefined;
+      const preciseAgreement =
+        !incoming ||
+        captures.every(
+          ({ capture }) =>
+            compareExact(
+              exactSleepSeconds(capture),
+              exactSleepSeconds(incoming.capture),
+            ) === 0,
+        );
+      const sameCaptureProfile =
+        !support?.same ||
+        support.other ||
+        (incoming
+          ? captures.length > 0 &&
+            captures.every(({ capture }) =>
+              isDeepStrictEqual(capture.profile, incoming.capture.profile),
+            )
+          : captures.length === 0);
       const same =
         fact.concept_id === input.conceptId &&
         fact.kind === input.kind &&
+        preciseAgreement &&
+        sameCaptureProfile &&
         sameCanonicalValue(fact.value, input.value) &&
         isDeepStrictEqual(fact.effective, input.effective);
       if (same) {
@@ -352,8 +610,16 @@ export async function ingest(
           'INSERT INTO health.provenance (person_id, fact_id, raw_id, transformation) VALUES ($1,$2,$3,$4)',
           [record.personId, fact.id, rawId, 'm1-map-v1'],
         );
-        if (fact.concept_id === 'sleep_duration')
-          await markManualSleepSupportChanged(db, record.personId, fact.id);
+        if (sleep) {
+          if (incoming && fact.epistemic === 'user_reported')
+            captures.push(incoming);
+          await markManualSleepSupportChanged(
+            db,
+            record.personId,
+            fact.id,
+            updateCaptures(fact.value, captures),
+          );
+        }
         await emit(
           db,
           record.personId,
@@ -363,7 +629,7 @@ export async function ingest(
         );
         return { state: 'duplicate', rawId };
       }
-      const support = await liveSupport(db, record.personId, fact.id, recordId);
+      support ??= await liveSupport(db, record.personId, fact.id, recordId);
       if (
         !support.same ||
         support.other ||

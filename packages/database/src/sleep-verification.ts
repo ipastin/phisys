@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
+import type { ManualSleepCapture } from '@myphisys/health-core';
 import type { Pool, PoolClient } from 'pg';
 import { activeSleepSupports, type SleepFactRow } from './analytics.js';
+import {
+  exactSleepVerificationPolicy,
+  inspectSleepCaptures,
+  localSleepDate,
+  sleepPrecisionDigest,
+} from './sleep-precision.js';
 import { withTransaction } from './transaction.js';
 
 const policyVersion = 'manual-sleep-verification-v1';
@@ -20,7 +27,9 @@ export type ManualSleepRevision = Readonly<{
   factId: string;
   value: unknown;
   effective: unknown;
-  supports: SleepFactRow['supports'];
+  supports: (SleepFactRow['supports'][number] & {
+    capture?: ManualSleepCapture;
+  })[];
   verification: Verification;
   hasUnresolvedConflict: boolean;
   revision: string;
@@ -189,6 +198,10 @@ export function createSleepVerificationService(
       db: PoolClient,
       binding: { personId: string; subject: string; version: string },
       preview: ManualSleepRevision,
+      evidence: {
+        digest: string | undefined;
+        legacySupports: SleepFactRow['supports'];
+      },
     ) => Promise<T>,
   ): Promise<T> {
     if (typeof factId !== 'string' || !factUuid.test(factId))
@@ -244,11 +257,16 @@ export function createSleepVerificationService(
         fact.supports.some(({ connectorId }) => connectorId !== 'manual')
       )
         throw new SleepVerificationError('revision_unavailable');
+      const { evidence, supports } = inspectSleepCaptures(
+        fact.value,
+        fact.supports,
+      );
+      const localDate = localSleepDate(fact.effective);
       const preview = {
         factId,
         value: fact.value,
         effective: fact.effective,
-        supports: fact.supports,
+        supports,
         verification: fact.verification,
         hasUnresolvedConflict: fact.has_unresolved_conflict,
       };
@@ -256,7 +274,9 @@ export function createSleepVerificationService(
       const revision = createHash('sha256')
         .update(
           JSON.stringify([
-            policyVersion,
+            evidence.status === 'ready' && localDate
+              ? exactSleepVerificationPolicy
+              : policyVersion,
             issuer,
             subject,
             personId,
@@ -265,7 +285,28 @@ export function createSleepVerificationService(
           ]),
         )
         .digest('hex');
-      return run(db, { personId, subject, version }, { ...preview, revision });
+      const digest =
+        evidence.status === 'ready' && localDate
+          ? sleepPrecisionDigest(
+              {
+                personId,
+                factId,
+                localDate,
+                fromRevision: version,
+                revisionFingerprint: revision,
+              },
+              evidence.supports,
+            )
+          : undefined;
+      return run(
+        db,
+        { personId, subject, version },
+        { ...preview, revision },
+        {
+          digest,
+          legacySupports: fact.supports,
+        },
+      );
     });
   }
 
@@ -280,51 +321,57 @@ export function createSleepVerificationService(
     const verification: Verification =
       action === 'confirm' ? 'user_verified' : 'unverified';
 
-    return withRevision(accessToken, factId, async (db, binding, preview) => {
-      const { personId, subject, version } = binding;
-      if (action === 'confirm' && preview.hasUnresolvedConflict)
-        throw new SleepVerificationError('revision_unavailable');
-      if (revision !== preview.revision) {
-        const replay = await db.query(
-          `SELECT 1 FROM health.sleep_verification_event
+    return withRevision(
+      accessToken,
+      factId,
+      async (db, binding, preview, evidence) => {
+        const { personId, subject, version } = binding;
+        if (action === 'confirm' && preview.hasUnresolvedConflict)
+          throw new SleepVerificationError('revision_unavailable');
+        if (revision !== preview.revision) {
+          const replay = await db.query(
+            `SELECT 1 FROM health.sleep_verification_event
            WHERE person_id=$1 AND fact_id=$2 AND from_revision=$3::bigint-1
              AND revision_fingerprint=$4 AND action=$5`,
-          [personId, preview.factId, version, revision, action],
-        );
-        if (!replay.rowCount || preview.verification !== verification)
-          throw new SleepVerificationError('stale_revision');
-        return { verification };
-      }
-      // A fresh revoke closes the revision even if a pending confirm has not reached SQL.
-      if (action === 'confirm' && preview.verification === verification)
-        return { verification };
+            [personId, preview.factId, version, revision, action],
+          );
+          if (!replay.rowCount || preview.verification !== verification)
+            throw new SleepVerificationError('stale_revision');
+          return { verification };
+        }
+        // A fresh revoke closes the revision even if a pending confirm has not reached SQL.
+        if (action === 'confirm' && preview.verification === verification)
+          return { verification };
 
-      await db.query(
-        `INSERT INTO health.sleep_verification_event
+        const digest = action === 'confirm' ? evidence.digest : undefined;
+        await db.query(
+          `INSERT INTO health.sleep_verification_event
            (person_id, fact_id, from_revision, issuer, subject, action,
-            policy_version, revision_fingerprint, supports)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [
-          personId,
-          preview.factId,
-          version,
-          issuer,
-          subject,
-          action,
-          policyVersion,
-          revision,
-          JSON.stringify(preview.supports),
-        ],
-      );
-      const updated = await db.query(
-        `UPDATE health.fact SET verification=$3, verification_revision=verification_revision+1
+            policy_version, revision_fingerprint, supports, precision_digest)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            personId,
+            preview.factId,
+            version,
+            issuer,
+            subject,
+            action,
+            digest ? exactSleepVerificationPolicy : policyVersion,
+            revision,
+            JSON.stringify(digest ? preview.supports : evidence.legacySupports),
+            digest ? Buffer.from(digest, 'hex') : null,
+          ],
+        );
+        const updated = await db.query(
+          `UPDATE health.fact SET verification=$3, verification_revision=verification_revision+1
          WHERE person_id=$1 AND id=$2`,
-        [personId, preview.factId, verification],
-      );
-      if (updated.rowCount !== 1)
-        throw new SleepVerificationError('revision_unavailable');
-      return { verification };
-    });
+          [personId, preview.factId, verification],
+        );
+        if (updated.rowCount !== 1)
+          throw new SleepVerificationError('revision_unavailable');
+        return { verification };
+      },
+    );
   }
 
   return {

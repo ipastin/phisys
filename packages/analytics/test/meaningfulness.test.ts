@@ -1,5 +1,15 @@
 import { expect, test, vi } from 'vitest';
-import type { Pool, SleepFactRow } from '@myphisys/database';
+import {
+  exactSleepVerificationPolicy,
+  sleepPrecisionDigest,
+  type Pool,
+  type SleepFactRow,
+} from '@myphisys/database';
+import {
+  captureManualSleep,
+  exactSleepSeconds,
+  type Quantity,
+} from '@myphisys/health-core';
 import {
   evaluateSleepMeaningfulness,
   evaluateSleepMetricStatePair,
@@ -56,6 +66,304 @@ function series(
 
 const evaluate = (facts: SleepFactRow[]) =>
   evaluateSleepMeaningfulness(facts, personId, window);
+
+function exactSeries(
+  historical: string | string[],
+  previous: string,
+  current: string | string[],
+): SleepFactRow[] {
+  return series().map((row, i) => {
+    const valueText =
+      i < 21
+        ? typeof historical === 'string'
+          ? historical
+          : historical[i]!
+        : i < 28
+          ? previous
+          : typeof current === 'string'
+            ? current
+            : current[i - 28]!;
+    const { capture, hours } = captureManualSleep(
+      {
+        id: 'test-decimal-hours',
+        version: '1',
+        unit: 'h',
+        mode: 'decimal_hours',
+        step: { numerator: '1', denominator: '10000000000000000' },
+        maxDigits: 18,
+      },
+      { valueText },
+    );
+    const supports = row.supports.map((support) => ({
+      ...support,
+      connectorId: 'manual',
+    }));
+    const captures = [{ rawId: supports[0]!.rawId, capture }];
+    const binding = {
+      personId,
+      factId: row.id,
+      localDate: (row.effective as { value: string }).value,
+      fromRevision: '0',
+      revisionFingerprint: 'a'.repeat(64),
+    };
+    return {
+      ...row,
+      verification: 'user_verified',
+      verification_revision: '1',
+      epistemic: 'user_reported',
+      supports,
+      value: {
+        kind: 'quantity',
+        originalValue: hours,
+        originalUnit: 'h',
+        canonicalValue: hours,
+        canonicalUnit: 'h',
+        manualSleepCaptures: captures,
+      },
+      precision: {
+        status: 'verified',
+        ...binding,
+        policyVersion: exactSleepVerificationPolicy,
+        digest: sleepPrecisionDigest(binding, [{ ...supports[0]!, capture }]),
+        captures,
+        seconds: exactSleepSeconds(capture),
+      },
+    };
+  });
+}
+
+test.each([
+  ['7', '7.7000000', '8.1999999', 'below', '44999991', '25000'],
+  ['7', '7.7000000', '8.2000000', 'at_or_above', '1800', '1'],
+  ['7', '7.7000000', '8.2000001', 'at_or_above', '45000009', '25000'],
+  ['9', '8.2000000', '7.7000001', 'below', '-44999991', '25000'],
+  ['9', '8.2000000', '7.7000000', 'at_or_above', '-1800', '1'],
+  ['9', '8.2000000', '7.6999999', 'at_or_above', '-45000009', '25000'],
+])(
+  'exact weekly boundary: %s, %s → %s',
+  (h, p, c, status, numerator, denominator) => {
+    const facts = exactSeries(h, p, c);
+    const decision = evaluate(facts);
+    expect(decision).toMatchObject({
+      status: 'held',
+      magnitude: {
+        status,
+        deltaSeconds: { numerator, denominator },
+        thresholdSeconds: 1800,
+      },
+      persistence: { status: 'pattern_observed' },
+    });
+    expect(
+      decision.magnitude.previous?.facts.map(({ factId }) => factId),
+    ).toEqual(facts.slice(21, 28).map(({ id }) => id));
+    expect(decision.magnitude.current?.facts[0]?.supports[0]).toMatchObject({
+      rawId: 'raw-29',
+      sourceId: 'source-a',
+      version: 1,
+      capture: { profile: { version: '1' }, original: { valueText: c } },
+    });
+    expect(evaluate([...facts].reverse())).toEqual(decision);
+  },
+);
+
+test.each([
+  ['7', '8', '8.4999999999999999', 0.5, '44999999999999991'],
+  ['10', '9', '8.5000000000000001', -0.5, '-44999999999999991'],
+])(
+  'exact magnitude distinguishes binary64 collisions for %s, %s → %s',
+  (h, p, corrected, d1, numerator) => {
+    const central = (text: string) => [
+      '8.25',
+      '8.25',
+      '8.25',
+      text,
+      '8.75',
+      '8.75',
+      '8.75',
+    ];
+    const equal = evaluate(exactSeries(h, p, central('8.5000000000000000')));
+    const below = evaluate(exactSeries(h, p, central(corrected)));
+    expect(equal.diff.deltaHours).toBe(d1);
+    expect(below.diff.deltaHours).toBe(d1);
+    expect(equal.magnitude).toMatchObject({
+      status: 'at_or_above',
+      deltaSeconds: { numerator: d1 > 0 ? '1800' : '-1800', denominator: '1' },
+    });
+    expect(below.magnitude).toMatchObject({
+      status: 'below',
+      deltaSeconds: { numerator, denominator: '25000000000000' },
+    });
+    expect(below.magnitude.inputFingerprint).not.toBe(
+      equal.magnitude.inputFingerprint,
+    );
+  },
+);
+
+test.each([
+  ['6.5', '7', 'toward_from_below', 'at_or_above'],
+  ['9.5', '9', 'toward_from_above', 'at_or_above'],
+  ['7.5', '8.5', 'crossed', 'at_or_above'],
+  ['7.5', '8', 'reached', 'unavailable'],
+  ['8', '7.5', 'away_from_below', 'at_or_above'],
+  ['8', '8.5', 'away_from_above', 'at_or_above'],
+  ['8', '8', 'unchanged', 'unavailable'],
+])('exact baseline direction for %s → %s is %s', (p, c, status, magnitude) => {
+  const decision = evaluate(exactSeries('8', p, c));
+  expect(decision).toMatchObject({
+    status: 'held',
+    baselineDirection: {
+      status,
+      baselineSeconds: { numerator: '28800', denominator: '1' },
+    },
+    magnitude: { status: magnitude },
+  });
+  expect(decision.baselineDirection.reference?.facts).toHaveLength(28);
+});
+
+test('exact direction uses the same even-count reference and is independent of magnitude', () => {
+  const midpoint = evaluate(
+    exactSeries(
+      [...Array<string>(14).fill('8'), ...Array<string>(7).fill('8.0000001')],
+      '9',
+      '8.0000000',
+    ),
+  );
+  expect(midpoint.baselineDirection).toMatchObject({
+    status: 'crossed',
+    baselineSeconds: { numerator: '1440000009', denominator: '50000' },
+  });
+  expect(midpoint.magnitude).toMatchObject({
+    status: 'unavailable',
+    reasonCode: 'input_gate_closed',
+  });
+
+  const legacyHistory = exactSeries('7', '8', '8.5');
+  function makeLegacy(row: SleepFactRow) {
+    delete (row.value as Quantity).manualSleepCaptures;
+    delete row.precision;
+  }
+  makeLegacy(legacyHistory[0]!);
+  const decision = evaluate(legacyHistory);
+  expect(decision.magnitude).toMatchObject({ status: 'at_or_above' });
+  expect(decision.baselineDirection).toMatchObject({
+    status: 'unavailable',
+    reasonCode: 'missing_precision_evidence',
+  });
+
+  makeLegacy(legacyHistory[28]!);
+  expect(evaluate(legacyHistory)).toMatchObject({
+    diff: {
+      status: 'numeric_changed',
+      qualityStatus: 'sufficient',
+      deltaHours: 0.5,
+    },
+    magnitude: {
+      status: 'unavailable',
+      reasonCode: 'missing_precision_evidence',
+    },
+  });
+});
+
+test('exact direction distinguishes rounded-equal weekly medians while the descriptive gate stays closed', () => {
+  const decision = evaluate(exactSeries('8', '8.5000000000000001', '8.5'));
+  expect(decision).toMatchObject({
+    status: 'held',
+    diff: { status: 'unchanged', deltaHours: 0 },
+    baselineDirection: { status: 'toward_from_above' },
+    magnitude: { status: 'unavailable', reasonCode: 'input_gate_closed' },
+  });
+});
+
+test('mixed-person, stale-revision and replaced-support evidence fails closed', () => {
+  const mixed = [
+    {
+      reasonCode: 'support_mismatch',
+      amend: (row: SleepFactRow) => {
+        if (row.precision?.status === 'verified')
+          row.precision.personId = otherPerson;
+      },
+    },
+    {
+      reasonCode: 'revision_unconfirmed',
+      amend: (row: SleepFactRow) => {
+        delete row.precision;
+      },
+    },
+    {
+      reasonCode: 'support_mismatch',
+      amend: (row: SleepFactRow) => {
+        row.verification_revision = '2';
+      },
+    },
+    {
+      reasonCode: 'support_mismatch',
+      amend: (row: SleepFactRow) => {
+        row.supports[0]!.version += 1;
+      },
+    },
+    {
+      reasonCode: 'support_mismatch',
+      amend: (row: SleepFactRow) => {
+        if (row.precision?.status === 'verified')
+          row.precision.digest = 'b'.repeat(64);
+      },
+    },
+  ];
+  for (const { reasonCode, amend } of mixed) {
+    const facts = exactSeries('7', '8', '8.5');
+    amend(facts[29]!);
+    const decision = evaluate(facts);
+    expect(decision.diff.deltaHours).toBe(0.5);
+    expect(decision).toMatchObject({
+      status: 'held',
+      magnitude: { status: 'unavailable', reasonCode, deltaSeconds: null },
+      baselineDirection: {
+        status: 'unavailable',
+        reasonCode,
+        baselineSeconds: null,
+      },
+    });
+  }
+});
+
+test('a new exact confirmation changes evidence fingerprints without changing the legacy input fingerprints', () => {
+  const facts = exactSeries('7', '8', '8.5');
+  const before = evaluate(facts);
+  const fact = facts[28]!;
+  const proof = fact.precision;
+  if (proof?.status !== 'verified')
+    throw new Error('Expected a verified fixture');
+  proof.fromRevision = '2';
+  fact.verification_revision = '3';
+  proof.digest = sleepPrecisionDigest(proof, [
+    { ...fact.supports[0]!, capture: proof.captures[0]!.capture },
+  ]);
+  const after = evaluate(facts);
+  expect(after.diff).toEqual(before.diff);
+  expect(after.baselineEvidence).toEqual(before.baselineEvidence);
+  expect(after.persistence).toEqual(before.persistence);
+  expect(after.magnitude.current?.facts[0]).toMatchObject({
+    fromRevision: '2',
+    digest: proof.digest,
+  });
+  expect(after.magnitude.inputFingerprint).not.toBe(
+    before.magnitude.inputFingerprint,
+  );
+  expect(after.baselineDirection.inputFingerprint).not.toBe(
+    before.baselineDirection.inputFingerprint,
+  );
+
+  const later = evaluateSleepMeaningfulness(facts, personId, {
+    ...window,
+    calculatedAt: '2026-02-05T13:00:00.000Z',
+  });
+  expect(later.magnitude.inputFingerprint).toBe(
+    after.magnitude.inputFingerprint,
+  );
+  expect(later.baselineDirection.inputFingerprint).toBe(
+    after.baselineDirection.inputFingerprint,
+  );
+});
 
 test('partial A17: zero and an isolated outlier leave the diff unchanged', () => {
   const unchanged = series(8);
@@ -652,6 +960,8 @@ test('runtime derives both analyses after one scoped read and rejects substitute
       { diff: foreignDiff },
       { baseline: otherRevision },
       { persistence: evaluate(series(6)).persistence },
+      { proof: true },
+      { magnitude: evaluate(series(6)).magnitude },
       { calculatedAt: window.calculatedAt },
       { knowledgeAsOf: window.calculatedAt },
     ]) {
@@ -681,6 +991,8 @@ test('runtime derives both analyses after one scoped read and rejects substitute
       calculatedAt: window.calculatedAt,
       inputFingerprint: decision.baselineEvidence.inputFingerprint,
     });
+    expect(decision.magnitude.calculatedAt).toBe(window.calculatedAt);
+    expect(decision.baselineDirection.calculatedAt).toBe(window.calculatedAt);
     expect(decision.diff.current.window).toEqual(originalRequest);
     expect(decision.diff.quality?.combined.calculatedAt).toBe(
       window.calculatedAt,

@@ -14,9 +14,11 @@ const schemaSentinels = {
   '0002':
     "SELECT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='health' AND tablename='fact' AND policyname='person_scope_analytics') AS present",
   '0003': "SELECT to_regclass('identity.person_owner') IS NOT NULL AS present",
+  '0004':
+    "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('health.sleep_verification_event') AND attname='precision_digest' AND NOT attisdropped) AS present",
 };
 try {
-  const versions = ['0001', '0002', '0003'] as const;
+  const versions = ['0001', '0002', '0003', '0004'] as const;
   for (const version of direction === 'up'
     ? versions
     : [...versions].reverse()) {

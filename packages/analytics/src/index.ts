@@ -2,9 +2,18 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
   readCurrentSleepFacts,
+  validateSleepPrecision,
   type Pool,
   type SleepFactRow,
+  type VerifiedSleepPrecision,
 } from '@myphisys/database';
+import {
+  compareExact,
+  meanExact,
+  subtractExact,
+  type ExactFraction,
+  type ManualSleepCapture,
+} from '@myphisys/health-core';
 
 export type MetricDefinition = {
   readonly id: 'sleep_duration';
@@ -1193,6 +1202,273 @@ function evaluateSleepPersistence(
   };
 }
 
+type ExactSleepWindow = {
+  window: Omit<QualityWindow, 'calculatedAt'>;
+  medianSeconds: ExactFraction;
+  facts: (Omit<VerifiedSleepPrecision, 'captures'> & {
+    supports: (SleepFactRow['supports'][number] & {
+      capture: ManualSleepCapture;
+    })[];
+  })[];
+};
+
+type SleepExactUnavailableReason =
+  | 'input_gate_closed'
+  | Extract<
+      NonNullable<SleepFactRow['precision']>,
+      { status: 'unavailable' }
+    >['reason'];
+
+type ExactSleepWindowResult =
+  | { status: 'verified'; evidence: ExactSleepWindow }
+  | { status: 'unavailable'; reasonCode: SleepExactUnavailableReason };
+
+const exactSleepThresholdSeconds = 1800;
+const exactSleepThreshold = {
+  numerator: String(exactSleepThresholdSeconds),
+  denominator: '1',
+};
+
+function exactSleepWindow(
+  quality: QualityResult,
+  getFact: (
+    factId: string,
+  ) => ExactSleepWindow['facts'][number] | SleepExactUnavailableReason,
+): ExactSleepWindowResult {
+  const facts: ExactSleepWindow['facts'] = [];
+  for (const factId of quality.provenance.factIds) {
+    const fact = getFact(factId);
+    if (typeof fact === 'string')
+      return { status: 'unavailable', reasonCode: fact };
+    facts.push(fact);
+  }
+  if (facts.length !== quality.coverage.observedDays)
+    return { status: 'unavailable', reasonCode: 'support_mismatch' };
+  const values = facts.map(({ seconds }) => seconds).sort(compareExact);
+  const middle = Math.floor(values.length / 2);
+  const { startDate, endDateExclusive, asOfDate } = quality.window;
+  return {
+    status: 'verified',
+    evidence: {
+      window: { startDate, endDateExclusive, asOfDate },
+      medianSeconds:
+        values.length % 2 === 0
+          ? meanExact(values[middle - 1]!, values[middle]!)
+          : values[middle]!,
+      facts,
+    },
+  };
+}
+
+function exactBaselineDirection(
+  previous: ExactFraction,
+  current: ExactFraction,
+  baseline: ExactFraction,
+) {
+  const movement = compareExact(current, previous);
+  if (movement === 0) return 'unchanged';
+  const previousSide = compareExact(previous, baseline);
+  const currentSide = compareExact(current, baseline);
+  if (currentSide === 0) return 'reached';
+  if (previousSide * currentSide < 0) return 'crossed';
+  if (currentSide < 0)
+    return movement > 0 ? 'toward_from_below' : 'away_from_below';
+  return movement < 0 ? 'toward_from_above' : 'away_from_above';
+}
+
+function evaluateExactSleepChange(
+  facts: SleepFactRow[],
+  personId: string,
+  diff: SleepMetricStateDiff,
+  baseline: SleepBaselineTrendResult,
+  baselineInputFingerprint: string,
+  persistence: SleepPersistenceEvidence,
+) {
+  const byId = new Map<string, SleepFactRow | null>();
+  for (const fact of facts) byId.set(fact.id, byId.has(fact.id) ? null : fact);
+  const proofs = new Map<string, ReturnType<typeof getFact>>();
+  function getFact(
+    factId: string,
+  ): ExactSleepWindow['facts'][number] | SleepExactUnavailableReason {
+    const cached = proofs.get(factId);
+    if (cached) return cached;
+    const fact = byId.get(factId);
+    if (!fact) return 'support_mismatch';
+    const precision = validateSleepPrecision(fact, personId.toLowerCase());
+    if (precision.status === 'unavailable') {
+      proofs.set(factId, precision.reason);
+      return precision.reason;
+    }
+    const { captures, ...binding } = precision;
+    const captureById = new Map(
+      captures.map(({ rawId, capture }) => [rawId, capture]),
+    );
+    const evidence = {
+      ...binding,
+      supports: fact.supports
+        .map((support) => ({
+          ...support,
+          capture: structuredClone(captureById.get(support.rawId)!),
+        }))
+        .sort((a, b) => a.rawId.localeCompare(b.rawId)),
+    };
+    proofs.set(factId, evidence);
+    return evidence;
+  }
+
+  const quality =
+    (diff.status === 'numeric_changed' || diff.status === 'unchanged') &&
+    diff.qualityStatus === 'sufficient' &&
+    diff.quality !== null &&
+    diff.quality.previous.coverage.observedDays ===
+      diff.comparisonParameters.previousDays &&
+    diff.quality.current.coverage.observedDays ===
+      diff.comparisonParameters.currentDays &&
+    baseline.baseline !== null &&
+    baseline.status === 'sufficient'
+      ? diff.quality
+      : null;
+  const magnitudeGateOpen =
+    quality !== null &&
+    diff.status === 'numeric_changed' &&
+    persistence.status === 'pattern_observed';
+  const closed = {
+    status: 'unavailable',
+    reasonCode: 'input_gate_closed',
+  } as const;
+  const previous = quality
+    ? exactSleepWindow(quality.previous, getFact)
+    : closed;
+  const current = quality ? exactSleepWindow(quality.current, getFact) : closed;
+  const reference = quality
+    ? exactSleepWindow(baseline.quality.reference, getFact)
+    : closed;
+  const base = {
+    personId,
+    metricId: baseline.metricId,
+    metricDefinitionVersion: baseline.metricDefinitionVersion,
+    calculatedAt: diff.calculatedAt,
+    knowledgeAsOf: diff.knowledgeAsOf,
+  };
+  const { startDate, endDateExclusive, asOfDate } =
+    baseline.quality.reference.window;
+  const inputs = {
+    personId,
+    metricId: base.metricId,
+    metricDefinitionVersion: base.metricDefinitionVersion,
+    comparisonParameters: diff.comparisonParameters,
+    baselineParameters: baseline.parameters,
+    qualityParameters: baseline.quality.combined.parameters,
+    previous: {
+      window: diff.previous.window,
+      inputFingerprint: diff.previous.inputFingerprint,
+    },
+    current: {
+      window: diff.current.window,
+      inputFingerprint: diff.current.inputFingerprint,
+    },
+    reference: {
+      window: { startDate, endDateExclusive, asOfDate },
+      inputFingerprint: baselineInputFingerprint,
+    },
+  };
+  const magnitudeAlgorithmVersion = 'sleep-exact-weekly-magnitude-v1' as const;
+  const magnitudeBase = {
+    ...base,
+    algorithmVersion: magnitudeAlgorithmVersion,
+    thresholdSeconds: exactSleepThresholdSeconds,
+    inputFingerprint: fingerprint({
+      inputs,
+      algorithmVersion: magnitudeAlgorithmVersion,
+      thresholdSeconds: exactSleepThresholdSeconds,
+      persistenceAlgorithmVersion: persistence.algorithmVersion,
+      persistenceParameters: persistence.parameters,
+      magnitudeGateOpen,
+      previous: magnitudeGateOpen ? previous : closed,
+      current: magnitudeGateOpen ? current : closed,
+    }),
+  };
+  const directionAlgorithmVersion =
+    'sleep-exact-baseline-direction-v1' as const;
+  const directionBase = {
+    ...base,
+    algorithmVersion: directionAlgorithmVersion,
+    inputFingerprint: fingerprint({
+      inputs,
+      algorithmVersion: directionAlgorithmVersion,
+      previous,
+      current,
+      reference,
+    }),
+  };
+  const weeklyBlocker =
+    previous.status === 'unavailable'
+      ? previous
+      : current.status === 'unavailable'
+        ? current
+        : null;
+  const weeklyWindows =
+    previous.status === 'verified' && current.status === 'verified'
+      ? { previous: previous.evidence, current: current.evidence }
+      : null;
+  const delta =
+    magnitudeGateOpen && weeklyWindows
+      ? subtractExact(
+          weeklyWindows.current.medianSeconds,
+          weeklyWindows.previous.medianSeconds,
+        )
+      : null;
+  const enough =
+    delta !== null &&
+    compareExact(
+      { ...delta, numerator: delta.numerator.replace(/^-/, '') },
+      exactSleepThreshold,
+    ) >= 0;
+  return {
+    magnitude:
+      delta && weeklyWindows
+        ? {
+            ...magnitudeBase,
+            ...weeklyWindows,
+            status: enough ? ('at_or_above' as const) : ('below' as const),
+            reasonCode: enough
+              ? ('threshold_met' as const)
+              : ('below_threshold' as const),
+            deltaSeconds: delta,
+          }
+        : {
+            ...magnitudeBase,
+            ...(magnitudeGateOpen ? (weeklyBlocker ?? closed) : closed),
+            deltaSeconds: null,
+            previous: null,
+            current: null,
+          },
+    baselineDirection:
+      weeklyWindows && reference.status === 'verified'
+        ? {
+            ...directionBase,
+            ...weeklyWindows,
+            status: exactBaselineDirection(
+              weeklyWindows.previous.medianSeconds,
+              weeklyWindows.current.medianSeconds,
+              reference.evidence.medianSeconds,
+            ),
+            reasonCode: 'direction_observed' as const,
+            baselineSeconds: reference.evidence.medianSeconds,
+            reference: reference.evidence,
+          }
+        : {
+            ...directionBase,
+            ...(weeklyBlocker ??
+              (reference.status === 'unavailable' ? reference : closed)),
+            baselineSeconds: null,
+            reference: null,
+            previous: null,
+            current: null,
+          },
+  };
+}
+
 export type SleepMeaningfulnessDecision = {
   kind: 'partial_sleep_meaningfulness';
   status: 'held';
@@ -1205,6 +1481,10 @@ export type SleepMeaningfulnessDecision = {
     result: SleepBaselineTrendResult;
   };
   persistence: SleepPersistenceEvidence;
+  magnitude: ReturnType<typeof evaluateExactSleepChange>['magnitude'];
+  baselineDirection: ReturnType<
+    typeof evaluateExactSleepChange
+  >['baselineDirection'];
   calculatedAt: string;
   knowledgeAsOf: 'unavailable';
 };
@@ -1245,6 +1525,12 @@ export function evaluateSleepMeaningfulness(
     ),
     result,
   };
+  const persistence = evaluateSleepPersistence(
+    facts,
+    personId,
+    result,
+    baselineEvidence.inputFingerprint,
+  );
   const reasonCodes: SleepMeaningfulnessReason[] = [];
   switch (diff.status) {
     case 'incompatible':
@@ -1283,11 +1569,14 @@ export function evaluateSleepMeaningfulness(
     reasonCodes,
     diff,
     baselineEvidence,
-    persistence: evaluateSleepPersistence(
+    persistence,
+    ...evaluateExactSleepChange(
       facts,
       personId,
+      diff,
       result,
       baselineEvidence.inputFingerprint,
+      persistence,
     ),
     calculatedAt: window.calculatedAt,
     knowledgeAsOf: 'unavailable',

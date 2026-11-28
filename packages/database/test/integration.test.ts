@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { Pool } from 'pg';
 import { beforeAll, afterAll, describe, expect, test } from 'vitest';
-import { uuidv7 } from '../src/index.js';
+import { exactSleepVerificationPolicy, uuidv7 } from '../src/index.js';
 
 if (!process.env.DATABASE_URL || process.env.M1_DISPOSABLE_DB !== '1')
   throw new Error(
@@ -21,6 +21,10 @@ const verificationUp = await readFile(
   new URL('../migrations/0003_up.sql', import.meta.url),
   'utf8',
 );
+const precisionUp = await readFile(
+  new URL('../migrations/0004_up.sql', import.meta.url),
+  'utf8',
+);
 const down = await readFile(
   new URL('../migrations/0001_down.sql', import.meta.url),
   'utf8',
@@ -31,6 +35,10 @@ const analyticsDown = await readFile(
 );
 const verificationDown = await readFile(
   new URL('../migrations/0003_down.sql', import.meta.url),
+  'utf8',
+);
+const precisionDown = await readFile(
+  new URL('../migrations/0004_down.sql', import.meta.url),
   'utf8',
 );
 
@@ -51,7 +59,7 @@ beforeAll(async () => {
     END IF;
     EXECUTE format('GRANT CREATE ON DATABASE %I TO myphisys_test_migration_owner', current_database());
   END $$`);
-  await migrateAsOwner(up, analyticsUp, verificationUp);
+  await migrateAsOwner(up, analyticsUp, verificationUp, precisionUp);
 });
 afterAll(async () => {
   await pool.end();
@@ -167,7 +175,16 @@ describe('M1 PostgreSQL foundation', () => {
       [personId, confirmedId, uuidv7()],
     );
 
-    await migrateAsOwner(verificationDown);
+    await migrateAsOwner(precisionDown, precisionUp);
+    expect(
+      (
+        await pool.query(
+          'SELECT precision_digest, policy_version FROM health.sleep_verification_event WHERE fact_id=$1',
+          [confirmedId],
+        )
+      ).rows,
+    ).toEqual([{ precision_digest: null, policy_version: 'fixture' }]);
+    await migrateAsOwner(precisionDown, verificationDown);
     try {
       const facts = await pool.query(
         'SELECT id, verification, origin_raw_id FROM health.fact WHERE id = ANY($1::uuid[])',
@@ -195,7 +212,7 @@ describe('M1 PostgreSQL foundation', () => {
         verifier_update: false,
       });
     } finally {
-      await migrateAsOwner(verificationUp);
+      await migrateAsOwner(verificationUp, precisionUp);
     }
   });
 
@@ -220,7 +237,7 @@ describe('M1 PostgreSQL foundation', () => {
         ])
       ).rowCount,
     ).toBe(0);
-    await migrateAsOwner(verificationDown);
+    await migrateAsOwner(precisionDown, verificationDown);
     expect(
       (
         await pool.query(
@@ -228,7 +245,14 @@ describe('M1 PostgreSQL foundation', () => {
         )
       ).rows[0]?.table_name,
     ).toBeNull();
-    await migrateAsOwner(analyticsDown, down, up, analyticsUp, verificationUp);
+    await migrateAsOwner(
+      analyticsDown,
+      down,
+      up,
+      analyticsUp,
+      verificationUp,
+      precisionUp,
+    );
     expect(
       (await pool.query("SELECT to_regclass('health.fact') AS table_name"))
         .rows[0]?.table_name,
@@ -244,5 +268,128 @@ describe('M1 PostgreSQL foundation', () => {
         )
       ).rows[0]?.table_name,
     ).toBe('health.sleep_verification_event');
+  });
+
+  test('precision read grants and rollback protect live and historical exact evidence', async () => {
+    const personId = uuidv7();
+    const otherPerson = uuidv7();
+    const rawId = await seedRaw(personId, 'manual');
+    const factId = uuidv7();
+    const subject = uuidv7();
+    const value = { kind: 'quantity', originalValue: 8, originalUnit: 'h' };
+    await pool.query(
+      `INSERT INTO health.fact (id, person_id, concept_id, kind, value, effective, recorded_at,
+         epistemic, verification, state, origin_raw_id, verification_revision)
+       VALUES ($1, $2, 'sleep_duration', 'observation', $3,
+         '{"kind":"local_date","value":"2026-01-01"}', now(),
+         'user_reported', 'user_verified', 'current', $4, 2)`,
+      [factId, personId, value, rawId],
+    );
+    await pool.query(
+      `INSERT INTO health.sleep_verification_event (person_id, fact_id, from_revision, issuer,
+         subject, action, policy_version, revision_fingerprint, supports, precision_digest)
+       SELECT $1, $2, revision, 'https://fixture.example/auth/v1', $3,
+         'confirm', $4, 'fixture', '[]'::jsonb, decode(repeat('ab', 32), 'hex')
+       FROM (VALUES (0), (1)) AS generations(revision)`,
+      [personId, factId, subject, exactSleepVerificationPolicy],
+    );
+    expect(
+      (
+        await pool.query(
+          `SELECT
+           has_column_privilege('myphisys_analytics', 'health.sleep_verification_event', 'precision_digest', 'INSERT') AS analytics_insert,
+           has_column_privilege('myphisys_analytics', 'health.sleep_verification_event', 'precision_digest', 'UPDATE') AS analytics_update,
+           has_column_privilege('myphisys_sleep_verifier', 'health.sleep_verification_event', 'precision_digest', 'SELECT') AS verifier_read,
+           has_column_privilege('myphisys_sleep_verifier', 'health.sleep_verification_event', 'precision_digest', 'INSERT') AS verifier_insert`,
+        )
+      ).rows,
+    ).toEqual([
+      {
+        analytics_insert: false,
+        analytics_update: false,
+        verifier_read: false,
+        verifier_insert: true,
+      },
+    ]);
+
+    const client = await pool.connect();
+    const readAudit = () =>
+      client.query(
+        'SELECT from_revision::text FROM health.sleep_verification_event WHERE fact_id=$1',
+        [factId],
+      );
+    try {
+      await client.query('BEGIN READ ONLY');
+      await client.query('SET LOCAL ROLE myphisys_analytics');
+      await client.query("SELECT set_config('app.person_id', $1, true)", [
+        otherPerson,
+      ]);
+      expect((await readAudit()).rows).toEqual([]);
+      await client.query("SELECT set_config('app.person_id', $1, true)", [
+        personId,
+      ]);
+      expect((await readAudit()).rows).toEqual([{ from_revision: '1' }]);
+      for (const query of [
+        'SELECT issuer, subject, supports, action FROM health.sleep_verification_event',
+        'SELECT payload FROM source.raw_record',
+      ]) {
+        await client.query('SAVEPOINT denied');
+        await expect(client.query(query)).rejects.toMatchObject({
+          code: '42501',
+        });
+        await client.query('ROLLBACK TO SAVEPOINT denied');
+        await client.query('RELEASE SAVEPOINT denied');
+      }
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+
+    await expect(migrateAsOwner(precisionDown)).rejects.toThrow(
+      'exact evidence exists',
+    );
+    await pool.query(
+      "UPDATE health.fact SET verification='unverified', verification_revision=3 WHERE id=$1",
+      [factId],
+    );
+    await expect(migrateAsOwner(precisionDown)).rejects.toThrow(
+      'exact evidence exists',
+    );
+    expect(
+      (
+        await pool.query(
+          `SELECT relforcerowsecurity FROM pg_class
+         WHERE oid IN ('health.fact'::regclass, 'health.sleep_verification_event'::regclass)`,
+        )
+      ).rows,
+    ).toEqual([{ relforcerowsecurity: true }, { relforcerowsecurity: true }]);
+    expect(
+      (
+        await pool.query(
+          'SELECT precision_digest FROM health.sleep_verification_event WHERE fact_id=$1',
+          [factId],
+        )
+      ).rows,
+    ).toEqual(
+      Array.from({ length: 2 }, () => ({
+        precision_digest: Buffer.from('ab'.repeat(32), 'hex'),
+      })),
+    );
+
+    await pool.query(
+      'DELETE FROM health.sleep_verification_event WHERE fact_id=$1',
+      [factId],
+    );
+    await pool.query(
+      'UPDATE health.fact SET value=value || \'{"manualSleepCaptures":[]}\'::jsonb WHERE id=$1',
+      [factId],
+    );
+    await expect(migrateAsOwner(precisionDown)).rejects.toThrow(
+      'exact evidence exists',
+    );
+    expect(
+      (await pool.query('SELECT value FROM health.fact WHERE id=$1', [factId]))
+        .rows,
+    ).toEqual([{ value: { ...value, manualSleepCaptures: [] } }]);
   });
 });

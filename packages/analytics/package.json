@@ -12,7 +12,8 @@
     "test:unit": "vitest run test --exclude test/integration.test.ts"
   },
   "dependencies": {
-    "@myphisys/database": "workspace:*"
+    "@myphisys/database": "workspace:*",
+    "@myphisys/health-core": "workspace:*"
   },
   "devDependencies": {
     "@myphisys/ingestion": "workspace:*"

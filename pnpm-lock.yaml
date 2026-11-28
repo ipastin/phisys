@@ -199,6 +199,9 @@ importers:
       '@myphisys/database':
         specifier: workspace:*
         version: link:../database
+      '@myphisys/health-core':
+        specifier: workspace:*
+        version: link:../health-core
     devDependencies:
       '@myphisys/ingestion':
         specifier: workspace:*
@@ -222,6 +225,9 @@ importers:
 
   packages/database:
     dependencies:
+      '@myphisys/health-core':
+        specifier: workspace:*
+        version: link:../health-core
       pg:
         specifier: 8.16.3
         version: 8.16.3
