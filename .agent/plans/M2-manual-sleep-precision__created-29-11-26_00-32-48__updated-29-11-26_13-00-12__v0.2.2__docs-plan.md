@@ -1,10 +1,10 @@
 ---
 title: 'MyPhisys — M2. Точная разница недельных медиан для Manual sleep_duration'
 created: '29-11-26 00-32-48'
-updated: '29-11-26 10-56-34'
+updated: '29-11-26 13-00-12'
 timezone: Europe/Moscow
-version: '0.2.1'
-commit: 'docs(plan): record Manual sleep evidence review fixes'
+version: '0.2.2'
+commit: 'docs(plan): record sleep conflict and live support acceptance'
 status: complete
 base: '1eeee613de434a6cd79948cd29542222d8c7c6c5'
 ---
@@ -22,6 +22,8 @@ base: '1eeee613de434a6cd79948cd29542222d8c7c6c5'
 База — `1eeee613de434a6cd79948cd29542222d8c7c6c5`, [PR #18](https://github.com/ipastin/phisys/pull/18) и успешный [CI #93](https://github.com/ipastin/phisys/actions/runs/46179332641). Ветка реализации — `codex/m2-manual-sleep-precision`, [draft PR #21](https://github.com/ipastin/phisys/pull/21). Исходный ExecPlan v0.1.0 — commit `de045fb4c0da93643766e53bf1931a87cb489780` на этой базе. Команды выполняются из корня репозитория.
 
 Владелец разрешил исправить P1 и три P2 независимого review [PR #21](https://github.com/ipastin/phisys/pull/21) на `cc833c21622441e272fadebade11566b605348dd`. Предыдущий [CI №95](https://github.com/ipastin/phisys/actions/runs/46197011087) относится к этому исходному head. Разрешение охватывает synthetic-регрессии, обновление draft и проверки на новом SHA.
+
+Владелец разрешил закрыть P1 и два P2 owner acceptance на `6f150cc0b76456735a7a3e4852a5576f9d7fb452`, обновить этот draft и прогнать проверки. [Исходный CI №97](https://github.com/ipastin/phisys/actions/runs/46240395255).
 
 ## 3. Context / Sources
 
@@ -69,6 +71,8 @@ Slice охватывает новый явный Manual-ввод в часах, 
 Реализация A использует [парсер и точные дроби](../../packages/health-core/src/sleep-precision.ts), [проверку состава и digest](../../packages/database/src/sleep-precision.ts), [прямую миграцию](../../packages/database/migrations/0004_up.sql) и [обратную миграцию](../../packages/database/migrations/0004_down.sql). [Тесты проекции](../../packages/health-core/test/sleep-precision.test.ts) проверяют обе стороны коллизии и ties-to-even. [Тесты mixed-support preview](../../packages/database/test/sleep-precision.test.ts) фиксируют поведение при расхождении числовых проекций в один ULP.
 
 Порядок реализации следует потоку данных — типы и доверенный захват → ingestion и хранение → verification/audit → чтение и pure evaluation → DB regressions и CI. Каждый следующий участок использует проверяемый результат предыдущего.
+
+Для owner acceptance на `6f150cc` изменены [ingestion](../../packages/ingestion/src/index.ts), [DB-сценарии через штатные сервисы](../../packages/analytics/test/integration.test.ts) и [чистая коррекция connector](../../packages/connectors/test/integration.test.ts). Для сохранённых спорных ревизий нужны [0005 up](../../packages/database/migrations/0005_up.sql), [0005 down](../../packages/database/migrations/0005_down.sql), [штатный migrator](../../packages/database/src/migrate.ts) и [проверка обновления](../../packages/database/test/integration.test.ts).
 
 ## 7. Milestones / Concrete steps
 
@@ -118,6 +122,15 @@ Slice охватывает новый явный Manual-ввод в часах, 
 
 Повторная DB-приёмка проходит через штатные writer, owner verification и person-scoped reader. На 35 датах несогласованные 7 и 4 часа сохраняют открытый конфликт после смены только capture profile, confirm отклоняется, magnitude недоступна и решение остаётся `held`. При двух legacy-вводах A/B, точной A v2, удалении B и точной A v3 становится доступным подтверждение новой A v3. Для обоих порядков внешнего и Manual импорта проверить числовую проекцию при смешанных supports, затем происхождение, смену поколения и свежий confirm после удаления внешнего. В pure evaluator мутация median, fact и вложенного capture у magnitude должна сохранять проверяемое baselineDirection, включая общие local dates двух окон.
 
+### Критерии повторной приёмки owner review
+
+| Сценарий | Ожидаемый результат штатного writer → verifier → reader |
+| --- | --- |
+| P1. Спор 7 и 4 ч, затем A v2 меняет профиль и вводит `7.0000000000000001` | Числа binary64 совпадают. Коррекция остаётся в Raw с `needs_review/value_conflict`. На прежнем factId виден исходный спор. Confirm отклоняется и точная величина недоступна. После удаления последнего принятого Raw повторный ввод под тем же eventKey также требует review. |
+| P2. Manual 8,5 ч и два внешних Raw по разные стороны от него | После tombstone Manual выбери через reader внешний Raw, чьё число стало текущим, и удали его. Оба числовых поля и provenance должны соответствовать единственному оставшемуся внешнему источнику. Возврат Manual с этим значением даёт `duplicate` и два живых support. |
+| P2. Внешний источник, Manual exact и Manual Number | Для обоих порядков начала после удаления внешнего Raw ожидаются `user_reported`, 8,5 ч и два Manual support. Свежий обычный confirm проходит. Exact остаётся `unavailable/missing_precision_evidence`. |
+| Upgrade старой базы | Сохранённый исходным writer спор на предшествующем factId закрывает подтверждение текущей ревизии после штатного migrate:up. Исходный Raw, историческая связь и audit сохраняются. Человек с тем же eventKey изолирован. Down/up сохраняет восстановленную связь и поколение. |
+
 ## 9. Progress
 
 - [x] 29-11-26 00-32-48 MSK · Сверены origin/main и merge PR #18, прочитаны source packs, текущие контракты и тесты. Выбрана рекомендуемая архитектура A.
@@ -131,6 +144,10 @@ Slice охватывает новый явный Manual-ввод в часах, 
 - [x] 29-11-26 10-38-01 MSK · На исходном ingestion три новых DB-сценария упали. Контроль Manual-first прошёл. Отдельная unit-регрессия воспроизвела мутацию недельной и reference evidence.
 - [x] 29-11-26 10-55-42 MSK · Локальный acceptance исправлений прошёл на коде `546f3e9534a2621fc9a3d983d042ba2a9f334c24`. [CI №96](https://github.com/ipastin/phisys/actions/runs/46239982294) завершился успешно на этом SHA.
 
+- [x] 29-11-26 12-32-31 MSK · Три новых synthetic DB-регрессии воспроизвели все три finding на исходном ingestion `6f150cc`. Отдельная база acceptance подготовлена для полного прогона.
+
+- [x] 29-11-26 12-59-37 MSK · Три сценария прошли на исправленном writer. Подтверждена совместимость с данными старого writer, завершены последовательный DB acceptance и CI №98 для кода `d42fc74f406069796560c1b5dbbd972552664654`.
+
 ## 10. Decision log
 
 | Дата MSK | Решение                                                                                                                                   | Статус и основание                                                                                                                          |
@@ -141,6 +158,10 @@ Slice охватывает новый явный Manual-ввод в часах, 
 | 29-11-26 | Первая версия принимает новый явный ввод. Архивный импорт допустим только с независимым, привязанным к старому capture доказательством.   | На этой базе источника таких архивных данных не установлено. Новый ввод владельца создаёт новую ревизию и действует с нового подтверждения. |
 
 Для смены профиля при открытом конфликте используется существующий factId и следующее поколение verification. Это сохраняет привязку к исходному расхождению. Создание нового спора дублировало бы один и тот же Raw. Для случая неполного покрытия единственной logical record используется штатный supersede. После tombstone переоценка epistemic опирается на Source каждого оставшегося Raw и полное покрытие доверенными captures. Изначальный origin и audit сохраняются, для подтверждения нужен новый preview. При обратном переходе, когда внешний источник вернулся и последний Manual удалён, ingestion восстанавливает часы из исходного числового поля оставшегося принятого внешнего Raw. При нескольких живых внешних supports выбирается первоначальный origin, если он ещё жив, затем порядок Raw ID. Analytics и verifier сохраняют прежние grants.
+
+29-11-26 12-32-31 MSK · Пока для этого person и event открыт спор, отличающаяся коррекция записывается в Raw со статусом обработки `needs_review`. Удаление последнего принятого support инвалидирует факт. Повторный ввод под тем же ключом сохраняет спор. Автоматическое разрешение по совпавшему `Number` потеряло бы независимое свидетельство. Перенос спора на каждый новый factId потребовал бы дублировать его историю. Для обычной проекции после tombstone используются число и Source одного живого Raw — исходного, пока он активен, иначе первого по Raw ID. Полнота exact captures проверяется отдельно при подтверждении и чтении.
+
+На disposable-базе исходный writer действительно оставил один спор на предшественнике. Исправления admission было недостаточно для этого состояния. Выбрана однократная миграция связей уже записанного спора. Предоставление eventKey из базовых таблиц потребителям расширило бы их доступ. Миграция оставляет читателям действующую проекцию и их column grants.
 
 ## 11. Surprises / Open questions
 
@@ -154,6 +175,8 @@ Slice охватывает новый явный Manual-ввод в часах, 
 Ввод повторяется по прежней идентичности Raw. Коррекция и accepted tombstone проходят обычную транзакцию ingestion. Сериализация по тому же факту, повторная проверка person/ревизии после ожидания и атомарность audit/status защищают точность от частичного успеха. Ошибка сверки digest закрывает использование только этого evidence и сохраняет исходные причины Quality.
 
 Сначала раскатывать аддитивную схему и совместимые reader/writer, затем включать новые capture-профили, когда каждый обслуживающий writer/verifier учитывает точные ревизии. При откате отключить новый режим и оставить совместимую обработку коррекций для уже существующих exact-фактов. Существующие Raw, факты и audit сохранять. `0004_down` восстанавливает прежние grants на disposable базе, но отказывается разрушать сохранённое точное evidence. Проверка наличия таких данных должна видеть все строки под владельцем без BYPASSRLS. Взять транзакционные блокировки и применить проверенный в `0003_down.sql` owner-only подход с восстановлением FORCE до commit и rollback при ошибке. Проверить и historical audit, и ещё неподтверждённые Canonical captures. Для реальных данных возможный destructive rollback требует отдельного решения.
+
+`0005_up` берёт `ACCESS EXCLUSIVE` на `health.fact`, затем на `health.conflict`. На время транзакции чтение и запись этих таблиц ждут. Обновление связывает каждый ранее оторванный unresolved Raw с текущим sleep fact того же person и event, сохраняет исходную связь и audit, увеличивает поколение затронутого факта один раз и сбрасывает его `user_verified`. Временные политики доступны только migration owner внутри транзакции. FORCE RLS остаётся включён и grants приложения сохраняются. Partial index обслуживает поиск открытых споров и служит sentinel штатного migrator. `0005_down` снимает индекс. Восстановленные связи и новые поколения сохраняются при откате. Повторный up проверен на той же fixture.
 
 ## 13. Outcomes / Retrospective
 
@@ -193,3 +216,22 @@ Slice охватывает новый явный Manual-ввод в часах, 
 После смены профиля у спорной записи остаются тот же factId и новый Raw support. Проверка владельца блокируется, численная magnitude недоступна. После нового точного ввода A v3 предыдущий preview отклоняется, свежий confirm связывает доказательство только с A v3. Внешний и Manual источники проверены в обоих порядках с числами, различающимися на один шаг binary64. Уход внешнего источника оставляет подтверждаемую Manual-ревизию. Обратный переход восстанавливает внешний Number и `source_recorded`. Старые подтверждения остаются историческими.
 
 Проверки включают FORCE RLS, запрет чтения Raw payload для analytics, единственный 35-дневный person-scoped fact SELECT, общий T1, D1, отдельное направление относительно baseline и решение `held`. Реальная Auth-сессия и production capture — `not_run`. Повторный owner review — `needs_review`. Полный docs-inclusive head и его отдельный exact-head run фиксируются в [описании PR #21](https://github.com/ipastin/phisys/pull/21) и [Checks](https://github.com/ipastin/phisys/pull/21/checks).
+
+
+### Owner acceptance на исходном head 6f150cc
+
+База `1eeee613de434a6cd79948cd29542222d8c7c6c5`, исходный head `6f150cc0b76456735a7a3e4852a5576f9d7fb452`. Исправления и тесты — [`d42fc74f406069796560c1b5dbbd972552664654`](https://github.com/ipastin/phisys/commit/d42fc74f406069796560c1b5dbbd972552664654). Время в таблице — MSK, 29-11-26. Команды запускаются из корня репозитория. Сравнение до и после использует один и тот же synthetic факт, созданный старым writer.
+
+| Проверка | Evidence |
+| --- | --- |
+| Исходное воспроизведение, 12-28-19 | `fail` · Три DB-регрессии на ingestion `6f150cc`. Исчезла связь открытого конфликта. После tombstone Canonical сохранил удалённое внешнее число. Внешний первый импорт оставил две Manual-записи в `source_recorded`. |
+| Те же три сценария после изменения writer, 12-35-14 | `pass` · Фильтр Vitest `^DB owner review:` в analytics DB выполнил три теста. Сценарий exact и legacy Manual проверяет оба порядка импорта. |
+| Upgrade на данных из исходного red run, 12-49–12-52 | `pass` · До `migrate:up` штатный owner confirm принял оторванную от спора ревизию. Reader дал `verified`, Quality `sufficient`, D1 +0,5 ч и `at_or_above`. После upgrade под владельцем без BYPASSRLS confirm вернул `revision_unavailable`, reader — `unverified` и `unavailable`. Quality стала `insufficient`, D1 и точная разница — `null`, Meaningfulness — `held`. FORCE RLS включён для обеих таблиц, временных политик осталось 0, доступ к Raw payload для обоих читателей закрыт. |
+| Полный PostgreSQL acceptance, 12-54–12-55 | `pass` · `M1_DISPOSABLE_DB=1 DATABASE_URL=<disposable> pnpm test:db`, PostgreSQL 16.10. 69 тестов (6 database, 15 ingestion, 5 connectors и 43 analytics). Upgrade включает изоляцию другого person с тем же eventKey, UUIDv7 новой связи, сохранение исходного Raw и безопасный повтор down/up. |
+| Workspace, 12-32–12-57 | `pass` · `pnpm install --offline --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test`, `pnpm build`, `git diff --check`. 127 unit и 19 architecture. При одновременном запуске DB и architecture промежуточный прогон превысил штатные таймауты. Последовательные полные повторы прошли с прежними лимитами. Локально Node 24.17.0, pnpm 12.13.0. |
+| Зависимости | `pass` · `pnpm audit --audit-level high`, 0 high/critical, 1 moderate. |
+| CI implementation SHA | `pass` · [MyPhisys validation №98](https://github.com/ipastin/phisys/actions/runs/46249846263) на `d42fc74f406069796560c1b5dbbd972552664654`. Полный head с этим ExecPlan и его exact-head run публикуются в [описании PR #21](https://github.com/ipastin/phisys/pull/21). |
+
+Статус решения остаётся `held`. У Step 13 по-прежнему одно person-scoped чтение 35 дат под `BEGIN READ ONLY`, общий T1 после чтения и описательный D1. Блокирующий Quality подавляет D1. `knowledgeAsOf` остаётся `unavailable`. Покрытие A13/A15/A16/A17/A20 частичное.
+
+`not_run` — production DB, реальная сессия Supabase и измерение времени блокировки 0005 на рабочем объёме. `needs_review` — owner acceptance нового head, допуск реального capture profile и отдельное решение о promotion. Step 14, merge и deploy остаются за пределами реализации.
