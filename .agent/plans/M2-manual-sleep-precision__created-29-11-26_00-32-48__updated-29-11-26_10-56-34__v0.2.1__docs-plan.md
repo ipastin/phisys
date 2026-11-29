@@ -1,10 +1,10 @@
 ---
-title: 'Phisys — M2. Точная разница недельных медиан для Manual sleep_duration'
+title: 'MyPhisys — M2. Точная разница недельных медиан для Manual sleep_duration'
 created: '29-11-26 00-32-48'
-updated: '29-11-26 01-28-35'
+updated: '29-11-26 10-56-34'
 timezone: Europe/Moscow
-version: '0.2.0'
-commit: 'docs(plan): record exact Manual sleep implementation'
+version: '0.2.1'
+commit: 'docs(plan): record Manual sleep evidence review fixes'
 status: complete
 base: '1eeee613de434a6cd79948cd29542222d8c7c6c5'
 ---
@@ -20,6 +20,8 @@ base: '1eeee613de434a6cd79948cd29542222d8c7c6c5'
 Владелец утвердил вариант A, реализацию по плану v0.1.0 и отдельный draft PR. Разрешены запись, проверка, отзыв и внутреннее evidence для точной включённой границы 1800 секунд. Результат Meaningfulness — `held`. Включение реального режима требует подтверждённой единицы и шага для этого режима. Положительное продвижение, Step 14, merge и deploy требуют отдельного решения.
 
 База — `1eeee613de434a6cd79948cd29542222d8c7c6c5`, [PR #18](https://github.com/ipastin/phisys/pull/18) и успешный [CI #93](https://github.com/ipastin/phisys/actions/runs/46179332641). Ветка реализации — `codex/m2-manual-sleep-precision`, [draft PR #21](https://github.com/ipastin/phisys/pull/21). Исходный ExecPlan v0.1.0 — commit `de045fb4c0da93643766e53bf1931a87cb489780` на этой базе. Команды выполняются из корня репозитория.
+
+Владелец разрешил исправить P1 и три P2 независимого review [PR #21](https://github.com/ipastin/phisys/pull/21) на `cc833c21622441e272fadebade11566b605348dd`. Предыдущий [CI №95](https://github.com/ipastin/phisys/actions/runs/46197011087) относится к этому исходному head. Разрешение охватывает synthetic-регрессии, обновление draft и проверки на новом SHA.
 
 ## 3. Context / Sources
 
@@ -114,6 +116,8 @@ Slice охватывает новый явный Manual-ввод в часах, 
 
 **Команды будущей реализации.** Из корня сверить `.node-version` и `packageManager`. Выполнить `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test` (unit и architecture), `pnpm build`. Для DB настроить `DATABASE_URL` только на одноразовую PostgreSQL 16 и запустить `M1_DISPOSABLE_DB=1 pnpm test:db`. DB suite начинает с database tests и затем проверяет ingestion, connectors, analytics. Источник и результат каждого теста записать с SHA, временем и job/test name. После разрешения draft PR сверить полный head/base и `validate`, audit и secret scan в [CI](../../.github/workflows/ci.yml). Записать run URL, event, head SHA и фактически проверенный checkout. Один лишь результат проверки merge-ref не доказывает отдельный запуск на exact head.
 
+Повторная DB-приёмка проходит через штатные writer, owner verification и person-scoped reader. На 35 датах несогласованные 7 и 4 часа сохраняют открытый конфликт после смены только capture profile, confirm отклоняется, magnitude недоступна и решение остаётся `held`. При двух legacy-вводах A/B, точной A v2, удалении B и точной A v3 становится доступным подтверждение новой A v3. Для обоих порядков внешнего и Manual импорта проверить числовую проекцию при смешанных supports, затем происхождение, смену поколения и свежий confirm после удаления внешнего. В pure evaluator мутация median, fact и вложенного capture у magnitude должна сохранять проверяемое baselineDirection, включая общие local dates двух окон.
+
 ## 9. Progress
 
 - [x] 29-11-26 00-32-48 MSK · Сверены origin/main и merge PR #18, прочитаны source packs, текущие контракты и тесты. Выбрана рекомендуемая архитектура A.
@@ -124,6 +128,9 @@ Slice охватывает новый явный Manual-ввод в часах, 
 - [x] 29-11-26 01-28-35 MSK · [CI #94](https://github.com/ipastin/phisys/actions/runs/46196670015) завершён успешно на точном implementation SHA. Создан draft PR #21.
 - [ ] Независимое owner review опубликованного head — отдельное решение после handoff.
 
+- [x] 29-11-26 10-38-01 MSK · На исходном ingestion три новых DB-сценария упали. Контроль Manual-first прошёл. Отдельная unit-регрессия воспроизвела мутацию недельной и reference evidence.
+- [x] 29-11-26 10-55-42 MSK · Локальный acceptance исправлений прошёл на коде `546f3e9534a2621fc9a3d983d042ba2a9f334c24`. [CI №96](https://github.com/ipastin/phisys/actions/runs/46239982294) завершился успешно на этом SHA.
+
 ## 10. Decision log
 
 | Дата MSK | Решение                                                                                                                                   | Статус и основание                                                                                                                          |
@@ -132,6 +139,8 @@ Slice охватывает новый явный Manual-ввод в часах, 
 | 29-11-26 | Утверждена A с существующим audit. B рассмотрен для отдельной истории нескольких типов аттестации.                                        | Утверждено владельцем для этого slice. Trade-offs приведены в §5.                                                                           |
 | 29-11-26 | Первое точное сравнение требует evidence для всех 14 входов. Восстановление только предполагаемой медианной строки из `Number` исключено. | Консервативный вариант реализации. Из двух строк с одинаковым `Number` неизвестный точный порядок может поменять четвёртое значение недели. |
 | 29-11-26 | Первая версия принимает новый явный ввод. Архивный импорт допустим только с независимым, привязанным к старому capture доказательством.   | На этой базе источника таких архивных данных не установлено. Новый ввод владельца создаёт новую ревизию и действует с нового подтверждения. |
+
+Для смены профиля при открытом конфликте используется существующий factId и следующее поколение verification. Это сохраняет привязку к исходному расхождению. Создание нового спора дублировало бы один и тот же Raw. Для случая неполного покрытия единственной logical record используется штатный supersede. После tombstone переоценка epistemic опирается на Source каждого оставшегося Raw и полное покрытие доверенными captures. Изначальный origin и audit сохраняются, для подтверждения нужен новый preview. При обратном переходе, когда внешний источник вернулся и последний Manual удалён, ingestion восстанавливает часы из исходного числового поля оставшегося принятого внешнего Raw. При нескольких живых внешних supports выбирается первоначальный origin, если он ещё жив, затем порядок Raw ID. Analytics и verifier сохраняют прежние grants.
 
 ## 11. Surprises / Open questions
 
@@ -166,4 +175,21 @@ Slice охватывает новый явный Manual-ввод в часах, 
 
 Для Manual write используется `createManualSleepWriter(pool, profile)`. Числовой ввод доступен через `manualRecords`. Точная исходная запись воспроизводима из профиля и значения каждого Raw. Событие `manual-sleep-verification-exact-v1` относится к поколению r и действительно при текущем r+1. После отзыва или изменения support чтение перестаёт подтверждать старое поколение. У смешанной Manual записи допустимый числовой результат сохраняется. После удаления Number-only support валидный точный support снова можно подтвердить.
 
-Подтверждённые окна дают внутренние `magnitude` и `baselineDirection` с раздельными fingerprints в составе partial Meaningfulness. Наличие точного изменения на 1800 секунд сохраняет `held`. Первый реальный capture profile и положительная policy требуют отдельных доказательств и решения владельца. Следующий шаг — независимое read-only review на итоговом head [PR #21](https://github.com/ipastin/phisys/pull/21). Полный SHA после изменения этого документа и соответствующий workflow run фиксируются в описании PR и в его [Checks](https://github.com/ipastin/phisys/pull/21/checks).
+Подтверждённые окна дают внутренние `magnitude` и `baselineDirection` с раздельными fingerprints в составе partial Meaningfulness. Наличие точного изменения на 1800 секунд сохраняет `held`. Первый реальный capture profile и положительная policy требуют отдельных доказательств и решения владельца. Независимое review исходного head и повторная приёмка исправлений приведены ниже.
+
+### Исправления независимого review PR #21
+
+База `main` — `1eeee613de434a6cd79948cd29542222d8c7c6c5`. Исходный head review — `cc833c21622441e272fadebade11566b605348dd`. Исправления и synthetic-регрессии — [commit 546f3e9](https://github.com/ipastin/phisys/commit/546f3e9534a2621fc9a3d983d042ba2a9f334c24). Локальные команды выполнены из корня репозитория 29-11-26, время MSK.
+
+| Время             | Command / action                                                                                                                              | Result и evidence                                                                                                                                 |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 10-34-50          | Focused DB на исходном ingestion, отдельный mutation-тест evaluator                                                                           | `fail` · Три DB-сценария воспроизвели findings. Manual-first прошёл как контроль. Изменение одной evidence до исправления меняло также вторую.    |
+| 10-46-01          | Обратный переход на промежуточной сборке                                                                                                      | `fail` · После повторного внешнего импорта и удаления Manual оба порядка сохраняли часы удалённого Manual и `user_reported`.                      |
+| 10-48-35–10-50-32 | `pnpm install --offline --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm build`, `pnpm test`, `git diff --check` | `pass` · 127 unit и 19 architecture. Для величины и направления проверены независимость недельных evidence и пересечение с 28-дневным reference.  |
+| 10-48-35–10-50-32 | `M1_DISPOSABLE_DB=1 DATABASE_URL=<disposable> pnpm test:db`, повторный focused run                                                            | `pass` · Чистая PostgreSQL 16.10, 65 DB-тестов (5 database, 15 ingestion, 5 connectors, 40 analytics). Все четыре focused DB cases прошли.        |
+| 10-48-35          | `pnpm audit --audit-level high`                                                                                                               | `pass` · Один moderate advisory, high/critical — 0.                                                                                               |
+| 10-55-42          | MyPhisys validation на SHA исправлений                                                                                                        | `pass` · [CI №96](https://github.com/ipastin/phisys/actions/runs/46239982294) завершился `success` на `546f3e9534a2621fc9a3d983d042ba2a9f334c24`. |
+
+После смены профиля у спорной записи остаются тот же factId и новый Raw support. Проверка владельца блокируется, численная magnitude недоступна. После нового точного ввода A v3 предыдущий preview отклоняется, свежий confirm связывает доказательство только с A v3. Внешний и Manual источники проверены в обоих порядках с числами, различающимися на один шаг binary64. Уход внешнего источника оставляет подтверждаемую Manual-ревизию. Обратный переход восстанавливает внешний Number и `source_recorded`. Старые подтверждения остаются историческими.
+
+Проверки включают FORCE RLS, запрет чтения Raw payload для analytics, единственный 35-дневный person-scoped fact SELECT, общий T1, D1, отдельное направление относительно baseline и решение `held`. Реальная Auth-сессия и production capture — `not_run`. Повторный owner review — `needs_review`. Полный docs-inclusive head и его отдельный exact-head run фиксируются в [описании PR #21](https://github.com/ipastin/phisys/pull/21) и [Checks](https://github.com/ipastin/phisys/pull/21/checks).
