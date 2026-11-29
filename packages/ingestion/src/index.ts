@@ -139,19 +139,16 @@ async function liveSupport(
   factId: string,
   recordId: string,
   ignoreTombstoneId: string | null = null,
-): Promise<{
-  same: boolean;
-  other: boolean;
-  all: Set<string>;
-  remaining: Set<string>;
-  remainingConnectors: Set<string>;
-}> {
+) {
   const support = await db.query<{
     id: string;
     same: boolean;
     connector_id: string;
+    hours: unknown;
   }>(
-    `SELECT r.id, r.record_id=$3 AS same, s.connector_id
+    `SELECT r.id, r.record_id=$3 AS same, s.connector_id,
+            CASE WHEN $4::uuid IS NOT NULL AND r.payload #>> '{payload,value,originalUnit}'='h'
+                 THEN r.payload #> '{payload,value,originalValue}' END AS hours
      FROM health.provenance p
      JOIN source.raw_record r ON r.id=p.raw_id AND r.person_id=p.person_id
      JOIN source.record sr ON sr.id=r.record_id AND sr.person_id=r.person_id
@@ -164,7 +161,8 @@ async function liveSupport(
          WHERE tombstone.person_id=r.person_id AND tombstone.record_id=r.record_id
            AND tombstone.version>r.version AND tombstone.operation='delete' AND q.id IS NULL
            AND tombstone.id IS DISTINCT FROM $4::uuid
-       )`,
+       )
+     ORDER BY r.id`,
     [personId, factId, recordId, ignoreTombstoneId],
   );
   const remaining = support.rows.filter((row) => !row.same);
@@ -172,8 +170,7 @@ async function liveSupport(
     same: support.rows.some((row) => row.same),
     other: remaining.length > 0,
     all: new Set(support.rows.map((row) => row.id)),
-    remaining: new Set(remaining.map((row) => row.id)),
-    remainingConnectors: new Set(remaining.map((row) => row.connector_id)),
+    remaining: new Map(remaining.map((row) => [row.id, row])),
   };
 }
 
@@ -223,43 +220,9 @@ function coversLiveSupports(
   );
 }
 
-async function hasUnresolvedConflict(
-  db: PoolClient,
-  personId: string,
-  factId: string,
-) {
-  const conflict = await db.query(
-    "SELECT 1 FROM health.conflict WHERE person_id=$1 AND existing_fact_id=$2 AND state='unresolved' LIMIT 1",
-    [personId, factId],
-  );
-  return conflict.rows.length > 0;
-}
-
-async function survivingExternalSleepHours(
-  db: PoolClient,
-  personId: string,
-  live: ReadonlySet<string>,
-  originRawId: string,
-): Promise<number> {
-  // Reproject from an accepted external upsert, preferring the original support while it is live.
-  const source = await db.query<{ hours: unknown }>(
-    `SELECT payload #> '{payload,value,originalValue}' AS hours FROM source.raw_record
-     WHERE person_id=$1 AND id=ANY($2::uuid[]) AND payload #>> '{payload,value,originalUnit}'='h'
-     ORDER BY (id=$3) DESC, id LIMIT 1`,
-    [personId, [...live], originRawId],
-  );
-  const hours = source.rows[0]?.hours;
-  if (typeof hours !== 'number' || !Number.isFinite(hours))
-    throw new Error(
-      'Accepted external sleep support is missing its original hours',
-    );
-  return hours;
-}
-
 function updateCaptures(
   value: unknown,
   captures: SleepSupportCapture[],
-  projectCapturedHours = false,
 ): Quantity | null {
   const quantity = value as Quantity;
   if (!captures.length) {
@@ -268,23 +231,7 @@ function updateCaptures(
     delete result.manualSleepCaptures;
     return result;
   }
-  const updated = { ...quantity, manualSleepCaptures: captures };
-  // Keep the existing Number until every live support can supply its replacement.
-  if (projectCapturedHours) {
-    const { capture } = captures[0]!;
-    const seconds = exactSleepSeconds(capture);
-    if (
-      captures.every(
-        (entry) =>
-          compareExact(exactSleepSeconds(entry.capture), seconds) === 0,
-      )
-    ) {
-      const { hours } = captureManualSleep(capture.profile, capture.original);
-      updated.originalValue = hours;
-      updated.canonicalValue = hours;
-    }
-  }
-  return updated;
+  return { ...quantity, manualSleepCaptures: captures };
 }
 
 async function emit(
@@ -565,41 +512,32 @@ async function ingestRecord(
           const captures = sleepCaptures(fact.value).filter(({ rawId }) =>
             support.remaining.has(rawId),
           );
-          const onlyExactManualRemains =
-            support.remainingConnectors.size === 1 &&
-            support.remainingConnectors.has('manual') &&
-            coversLiveSupports(captures, support.remaining);
-          let value = updateCaptures(
-            fact.value,
-            captures,
-            onlyExactManualRemains,
-          );
-          const restoreExternal =
-            record.connectorId === 'manual' &&
-            !support.remainingConnectors.has('manual');
-          if (restoreExternal) {
-            const hours = await survivingExternalSleepHours(
-              db,
-              record.personId,
-              support.remaining,
-              fact.origin_raw_id,
+          // Keep the original Raw while live, then prefer the lowest surviving Raw ID.
+          const survivor =
+            support.remaining.get(fact.origin_raw_id) ??
+            support.remaining.values().next().value!;
+          const exact = captures.find(({ rawId }) => rawId === survivor.id);
+          const hours = exact
+            ? captureManualSleep(exact.capture.profile, exact.capture.original)
+                .hours
+            : survivor.hours;
+          if (typeof hours !== 'number' || !Number.isFinite(hours))
+            throw new Error(
+              'Accepted sleep support is missing its original hours',
             );
-            value = {
-              ...(value ?? (fact.value as Quantity)),
-              originalValue: hours,
-              canonicalValue: hours,
-            };
-          }
           await markManualSleepSupportChanged(
             db,
             record.personId,
             fact.id,
-            value,
-            onlyExactManualRemains
+            {
+              ...(updateCaptures(fact.value, captures) ??
+                (fact.value as Quantity)),
+              originalValue: hours,
+              canonicalValue: hours,
+            },
+            survivor.connector_id === 'manual'
               ? 'user_reported'
-              : restoreExternal
-                ? 'source_recorded'
-                : null,
+              : 'source_recorded',
           );
         }
       }
@@ -652,6 +590,16 @@ async function ingestRecord(
       throw error;
     }
 
+    // The dispute belongs to this event even if its last accepted support was withdrawn.
+    const openConflict =
+      input.conceptId === 'sleep_duration'
+        ? (
+            await db.query<{ type: string }>(
+              "SELECT type FROM health.conflict WHERE person_id=$1 AND event_key=$2 AND state='unresolved' ORDER BY id LIMIT 1",
+              [record.personId, eventKey],
+            )
+          ).rows[0]
+        : undefined;
     if (fact && typeof fact.id === 'string') {
       const sleep =
         fact.concept_id === 'sleep_duration' &&
@@ -691,11 +639,7 @@ async function ingestRecord(
         sameCanonicalValue(fact.value, input.value) &&
         isDeepStrictEqual(fact.effective, input.effective);
       // Keep a disputed observation on its factId when only capture metadata changes.
-      if (
-        sameObservation &&
-        (sameCaptureProfile ||
-          (await hasUnresolvedConflict(db, record.personId, fact.id)))
-      ) {
+      if (sameObservation && (sameCaptureProfile || openConflict)) {
         await db.query(
           'INSERT INTO health.provenance (person_id, fact_id, raw_id, transformation) VALUES ($1,$2,$3,$4)',
           [record.personId, fact.id, rawId, 'm1-map-v1'],
@@ -742,6 +686,25 @@ async function ingestRecord(
         );
         return { state: 'needs_review', rawId, reason };
       }
+    }
+    if (openConflict) {
+      await emit(
+        db,
+        record.personId,
+        `${rawId}:review`,
+        'source.needs_review',
+        rawId,
+      );
+      return {
+        state: 'needs_review',
+        rawId,
+        reason:
+          openConflict.type === 'semantic_conflict'
+            ? 'semantic_conflict'
+            : 'value_conflict',
+      };
+    }
+    if (fact && typeof fact.id === 'string') {
       await db.query(
         'UPDATE health.fact SET state=$1 WHERE person_id=$2 AND id=$3',
         ['superseded', record.personId, fact.id],

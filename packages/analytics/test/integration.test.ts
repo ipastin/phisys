@@ -750,6 +750,296 @@ test('DB exact Manual re-entry after mixed legacy supports permits a fresh confi
   });
 });
 
+test('DB owner review: a same-Number exact correction preserves the live dispute', async () => {
+  const owner = await confirmedSeries(
+    (day) => (day > 28 ? '7' : day > 21 ? '6.5' : '8'),
+    [],
+    syntheticSleepWriter(1),
+  );
+  const evaluate = () =>
+    sleepMeaningfulness(reader, owner.personId, exactRequest);
+  await expect(evaluate()).resolves.toMatchObject({
+    status: 'held',
+    diff: { deltaHours: 0.5, qualityStatus: 'sufficient' },
+    magnitude: { status: 'at_or_above' },
+  });
+  const disputed = await exactWriter({
+    ...exactNight(owner.personId, 32, '4'),
+    externalRecordId: 'independent-dispute',
+  });
+  expect(disputed).toMatchObject({
+    state: 'needs_review',
+    reason: 'value_conflict',
+  });
+
+  const correction = exactNight(owner.personId, 32, '7.0000000000000001', 2);
+  expect(Number(correction.valueText)).toBe(7);
+  const corrected = await exactWriter(correction);
+  expect(corrected).toMatchObject({
+    state: 'needs_review',
+    reason: 'value_conflict',
+  });
+  const stored = await admin.query(
+    `SELECT version, payload#>>'{payload,manualSleepCapture,original,valueText}' AS original
+       FROM source.raw_record WHERE person_id=$1 AND id=$2`,
+    [owner.personId, corrected.rawId],
+  );
+  expect(stored.rows).toEqual([{ version: 2, original: correction.valueText }]);
+
+  const read = () =>
+    readCurrentSleepFacts(
+      reader,
+      owner.personId,
+      correction.effective.value,
+      '2026-02-02',
+    );
+  const current = await read();
+  expect(current).toMatchObject([
+    {
+      id: owner.ids[31],
+      value: { canonicalValue: 7 },
+      has_unresolved_conflict: true,
+      precision: { status: 'unavailable', reason: 'support_mismatch' },
+    },
+  ]);
+  const factId = current[0]!.id;
+  const conflict = await admin.query(
+    `SELECT 1 FROM health.conflict WHERE person_id=$1 AND existing_fact_id=$2
+       AND incoming_raw_id=$3 AND state='unresolved' AND type='value_conflict'`,
+    [owner.personId, factId, disputed.rawId],
+  );
+  expect(conflict.rowCount).toBe(1);
+  const preview = await verificationService.getRevision(owner.token, factId);
+  expect(preview.supports.map(({ rawId }) => rawId)).not.toContain(
+    corrected.rawId,
+  );
+  await expect(
+    verificationService.confirm(owner.token, preview),
+  ).rejects.toMatchObject({
+    code: 'revision_unavailable',
+  });
+  const blocked = await evaluate();
+  expect(blocked).toMatchObject({
+    status: 'held',
+    magnitude: { status: 'unavailable', deltaSeconds: null },
+  });
+  expect(blocked.diff.qualityStatus).not.toBe('sufficient');
+  await expect(
+    ingest(writer, {
+      ...manualNight(owner.personId, correction.effective.value, 7, 3),
+      operation: 'delete',
+      payload: {},
+    }),
+  ).resolves.toMatchObject({ state: 'imported' });
+  await expect(
+    exactWriter({ ...correction, version: 4 }),
+  ).resolves.toMatchObject({
+    state: 'needs_review',
+    reason: 'value_conflict',
+  });
+  await expect(read()).resolves.toEqual([]);
+}, 60_000);
+
+test('DB owner review: withdrawing the selected external support uses the actual survivor', async () => {
+  const owner = await verificationOwner();
+  syntheticSupabase(new Map([[owner.token, owner.subject]]));
+  const input = exactNight(owner.personId, 1, '8.5');
+  const date = input.effective.value;
+  const factId = await writeExact(input);
+  const manual = manualNight(owner.personId, date, 8.5);
+  const external = [
+    {
+      connectorId: 'synthetic-external-b',
+      externalRecordId: 'b',
+      hours: 8.500000000000002,
+    },
+    {
+      connectorId: 'synthetic-external-c',
+      externalRecordId: 'c',
+      hours: 8.499999999999998,
+    },
+  ].map(({ hours, ...identity }) => ({
+    hours,
+    record: { ...manualNight(owner.personId, date, hours), ...identity },
+  }));
+  const supports = [];
+  for (const { hours, record } of external) {
+    const result = await ingest(writer, record);
+    expect(result.state).toBe('duplicate');
+    supports.push({ hours, record, rawId: result.rawId });
+  }
+  const read = () =>
+    readCurrentSleepFacts(reader, owner.personId, date, '2026-01-02');
+  const withdraw = (record: typeof manual) =>
+    ingest(writer, { ...record, version: 2, operation: 'delete', payload: {} });
+  await expect(withdraw(manual)).resolves.toMatchObject({ state: 'imported' });
+
+  const [bridged] = await read();
+  const chosen = supports.find(
+    ({ hours }) =>
+      (bridged?.value as { canonicalValue: number } | undefined)
+        ?.canonicalValue === hours,
+  );
+  const survivor = supports.find((support) => support !== chosen);
+  if (!chosen || !survivor)
+    throw new Error('Expected one of the external values to be selected');
+  const source = await admin.query<{ id: string }>(
+    `SELECT s.id FROM source.raw_record r
+       JOIN source.record sr ON sr.person_id=r.person_id AND sr.id=r.record_id
+       JOIN source.source s ON s.person_id=sr.person_id AND s.id=sr.source_id
+       WHERE r.person_id=$1 AND r.id=$2 AND s.connector_id=$3 AND sr.external_record_id=$4`,
+    [
+      owner.personId,
+      survivor.rawId,
+      survivor.record.connectorId,
+      survivor.record.externalRecordId,
+    ],
+  );
+  expect(source.rows).toEqual([{ id: expect.any(String) }]);
+  await expect(withdraw(chosen.record)).resolves.toMatchObject({
+    state: 'imported',
+  });
+  const activeSupport = {
+    rawId: survivor.rawId,
+    sourceId: source.rows[0]!.id,
+    connectorId: survivor.record.connectorId,
+    version: 1,
+    transformation: 'm1-map-v1',
+  };
+  const survivingValue = {
+    originalValue: survivor.hours,
+    canonicalValue: survivor.hours,
+  };
+  const current = await read();
+  expect(current).toMatchObject([
+    {
+      id: factId,
+      value: survivingValue,
+      epistemic: 'source_recorded',
+      verification: 'unverified',
+      has_unresolved_conflict: false,
+      supports: [activeSupport],
+    },
+  ]);
+  await expect(
+    verificationService.getRevision(owner.token, factId),
+  ).rejects.toMatchObject({
+    code: 'revision_unavailable',
+  });
+  const returned = await exactWriter({
+    ...input,
+    version: 3,
+    valueText: String(survivor.hours),
+  });
+  expect(returned.state).toBe('duplicate');
+  const mixed = await read();
+  expect(mixed).toMatchObject([
+    {
+      id: factId,
+      value: survivingValue,
+      has_unresolved_conflict: false,
+      supports: expect.arrayContaining([
+        activeSupport,
+        expect.objectContaining({
+          connectorId: 'manual',
+          rawId: returned.rawId,
+          version: 3,
+        }),
+      ]),
+      precision: { status: 'unavailable' },
+    },
+  ]);
+  expect(mixed[0]!.supports).toHaveLength(2);
+});
+
+test('DB owner review: removing external support restores ordinary Manual verification with legacy evidence', async () => {
+  for (const first of ['external', 'manual']) {
+    const owner = await verificationOwner();
+    syntheticSupabase(new Map([[owner.token, owner.subject]]));
+    const input = exactNight(owner.personId, 1, '8.5');
+    const date = input.effective.value;
+    const external = {
+      ...manualNight(owner.personId, date, 8.500000000000002),
+      connectorId: 'synthetic-external',
+      externalRecordId: 'external-entry',
+    };
+    const legacy = {
+      ...manualNight(owner.personId, date, 8.5),
+      externalRecordId: 'legacy-entry',
+    };
+    const initial =
+      first === 'external'
+        ? await ingest(writer, external)
+        : await exactWriter(input);
+    if (initial.state !== 'imported' || !initial.factId)
+      throw new Error(`Expected a synthetic sleep fact with ${first} first`);
+    const added =
+      first === 'external'
+        ? await exactWriter(input)
+        : await ingest(writer, external);
+    const legacySupport = await ingest(writer, legacy);
+    expect(added.state).toBe('duplicate');
+    expect(legacySupport.state).toBe('duplicate');
+    await expect(
+      verificationService.getRevision(owner.token, initial.factId),
+    ).rejects.toMatchObject({
+      code: 'revision_unavailable',
+    });
+    await expect(
+      ingest(writer, {
+        ...external,
+        version: 2,
+        operation: 'delete',
+        payload: {},
+      }),
+    ).resolves.toMatchObject({ state: 'imported' });
+
+    const read = () =>
+      readCurrentSleepFacts(reader, owner.personId, date, '2026-01-02');
+    const current = await read();
+    expect(current, `${first} first`).toMatchObject([
+      {
+        id: initial.factId,
+        epistemic: 'user_reported',
+        value: { originalValue: 8.5, canonicalValue: 8.5 },
+        verification: 'unverified',
+        has_unresolved_conflict: false,
+        supports: expect.arrayContaining([
+          expect.objectContaining({
+            connectorId: 'manual',
+            rawId: first === 'external' ? added.rawId : initial.rawId,
+            version: 1,
+          }),
+          expect.objectContaining({
+            connectorId: 'manual',
+            rawId: legacySupport.rawId,
+            version: 1,
+          }),
+        ]),
+      },
+    ]);
+    expect(current[0]!.supports).toHaveLength(2);
+    const preview = await verificationService.getRevision(
+      owner.token,
+      initial.factId,
+    );
+    await expect(
+      verificationService.confirm(owner.token, preview),
+    ).resolves.toEqual({
+      verification: 'user_verified',
+    });
+    expect(await read()).toMatchObject([
+      {
+        verification: 'user_verified',
+        precision: {
+          status: 'unavailable',
+          reason: 'missing_precision_evidence',
+        },
+      },
+    ]);
+  }
+});
+
 test.each(['external', 'manual'] as const)(
   'DB exact Manual support becomes verifiable after removing the external source, %s first',
   async (first) => {

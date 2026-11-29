@@ -25,6 +25,10 @@ const precisionUp = await readFile(
   new URL('../migrations/0004_up.sql', import.meta.url),
   'utf8',
 );
+const sleepConflictUp = await readFile(
+  new URL('../migrations/0005_up.sql', import.meta.url),
+  'utf8',
+);
 const down = await readFile(
   new URL('../migrations/0001_down.sql', import.meta.url),
   'utf8',
@@ -39,6 +43,10 @@ const verificationDown = await readFile(
 );
 const precisionDown = await readFile(
   new URL('../migrations/0004_down.sql', import.meta.url),
+  'utf8',
+);
+const sleepConflictDown = await readFile(
+  new URL('../migrations/0005_down.sql', import.meta.url),
   'utf8',
 );
 
@@ -59,7 +67,13 @@ beforeAll(async () => {
     END IF;
     EXECUTE format('GRANT CREATE ON DATABASE %I TO myphisys_test_migration_owner', current_database());
   END $$`);
-  await migrateAsOwner(up, analyticsUp, verificationUp, precisionUp);
+  await migrateAsOwner(
+    up,
+    analyticsUp,
+    verificationUp,
+    precisionUp,
+    sleepConflictUp,
+  );
 });
 afterAll(async () => {
   await pool.end();
@@ -184,7 +198,7 @@ describe('M1 PostgreSQL foundation', () => {
         )
       ).rows,
     ).toEqual([{ precision_digest: null, policy_version: 'fixture' }]);
-    await migrateAsOwner(precisionDown, verificationDown);
+    await migrateAsOwner(sleepConflictDown, precisionDown, verificationDown);
     try {
       const facts = await pool.query(
         'SELECT id, verification, origin_raw_id FROM health.fact WHERE id = ANY($1::uuid[])',
@@ -212,7 +226,7 @@ describe('M1 PostgreSQL foundation', () => {
         verifier_update: false,
       });
     } finally {
-      await migrateAsOwner(verificationUp, precisionUp);
+      await migrateAsOwner(verificationUp, precisionUp, sleepConflictUp);
     }
   });
 
@@ -237,7 +251,7 @@ describe('M1 PostgreSQL foundation', () => {
         ])
       ).rowCount,
     ).toBe(0);
-    await migrateAsOwner(precisionDown, verificationDown);
+    await migrateAsOwner(sleepConflictDown, precisionDown, verificationDown);
     expect(
       (
         await pool.query(
@@ -252,6 +266,7 @@ describe('M1 PostgreSQL foundation', () => {
       analyticsUp,
       verificationUp,
       precisionUp,
+      sleepConflictUp,
     );
     expect(
       (await pool.query("SELECT to_regclass('health.fact') AS table_name"))
@@ -268,6 +283,138 @@ describe('M1 PostgreSQL foundation', () => {
         )
       ).rows[0]?.table_name,
     ).toBe('health.sleep_verification_event');
+  });
+
+  test('sleep conflict upgrade recovers a detached disagreement once and keeps both links on down', async () => {
+    const personId = uuidv7();
+    const otherPerson = uuidv7();
+    const priorRaw = await seedRaw(personId, 'manual');
+    const otherRaw = await seedRaw(otherPerson, 'manual');
+    const currentRaw = uuidv7();
+    const incomingRaw = uuidv7();
+    const priorFact = uuidv7();
+    const currentFact = uuidv7();
+    const otherFact = uuidv7();
+    const conflictId = uuidv7();
+    const eventKey = 'manual-sleep:2026-01-01';
+
+    await migrateAsOwner(sleepConflictDown);
+    try {
+      await pool.query(
+        `INSERT INTO source.raw_record (id, person_id, record_id, version, operation, payload, content_hash)
+         SELECT $1, person_id, record_id, 2, 'upsert', '{}', 'correction'
+         FROM source.raw_record WHERE id=$2`,
+        [currentRaw, priorRaw],
+      );
+      await pool.query(
+        `WITH dispute_record AS (
+           INSERT INTO source.record (id, person_id, source_id, external_record_id)
+           SELECT $1, person_id, id, 'independent-dispute' FROM source.source WHERE person_id=$2
+           RETURNING id, person_id
+         )
+         INSERT INTO source.raw_record (id, person_id, record_id, version, operation, payload, content_hash)
+         SELECT $3, person_id, id, 1, 'upsert', '{}', 'dispute' FROM dispute_record`,
+        [uuidv7(), personId, incomingRaw],
+      );
+      await pool.query(
+        `INSERT INTO health.fact (id, person_id, concept_id, kind, value, effective, recorded_at,
+           epistemic, verification, state, event_key, supersedes_id, origin_raw_id, verification_revision)
+         SELECT id, person, 'sleep_duration', 'observation',
+           jsonb_build_object('kind', 'quantity', 'originalValue', 7, 'originalUnit', 'h',
+             'canonicalValue', 7, 'canonicalUnit', 'h'),
+           '{"kind":"local_date","value":"2026-01-01"}', now(),
+           'user_reported', verification, state, $1, supersedes, raw, revision
+         FROM (VALUES
+           ($2::uuid, $5::uuid, 'unverified', 'superseded', NULL::uuid, $7::uuid, 0),
+           ($3::uuid, $5::uuid, 'user_verified', 'current', $2::uuid, $8::uuid, 6),
+           ($4::uuid, $6::uuid, 'user_verified', 'current', NULL::uuid, $9::uuid, 6)
+         ) AS fixture(id, person, verification, state, supersedes, raw, revision)`,
+        [
+          eventKey,
+          priorFact,
+          currentFact,
+          otherFact,
+          personId,
+          otherPerson,
+          priorRaw,
+          currentRaw,
+          otherRaw,
+        ],
+      );
+      await pool.query(
+        `INSERT INTO health.conflict (id, person_id, event_key, existing_fact_id, incoming_raw_id, type)
+         VALUES ($1, $2, $3, $4, $5, 'value_conflict')`,
+        [conflictId, personId, eventKey, priorFact, incomingRaw],
+      );
+    } finally {
+      await migrateAsOwner(sleepConflictUp);
+    }
+
+    const expectRepairedState = async () => {
+      const links = await pool.query(
+        `SELECT id, person_id, existing_fact_id, incoming_raw_id, type, state
+           FROM health.conflict WHERE event_key=$1`,
+        [eventKey],
+      );
+      const disagreement = {
+        person_id: personId,
+        incoming_raw_id: incomingRaw,
+        type: 'value_conflict',
+        state: 'unresolved',
+      };
+      expect(links.rows).toHaveLength(2);
+      expect(links.rows).toEqual(
+        expect.arrayContaining([
+          { ...disagreement, id: conflictId, existing_fact_id: priorFact },
+          {
+            ...disagreement,
+            id: expect.stringMatching(
+              /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+            ),
+            existing_fact_id: currentFact,
+          },
+        ]),
+      );
+      const facts = await pool.query(
+        `SELECT id, verification, verification_revision::text AS revision
+           FROM health.fact WHERE id=ANY($1::uuid[])`,
+        [[priorFact, currentFact, otherFact]],
+      );
+      expect(facts.rows).toHaveLength(3);
+      expect(facts.rows).toEqual(
+        expect.arrayContaining([
+          { id: priorFact, verification: 'unverified', revision: '0' },
+          { id: currentFact, verification: 'unverified', revision: '7' },
+          { id: otherFact, verification: 'user_verified', revision: '6' },
+        ]),
+      );
+    };
+    const readIndex = async () =>
+      (
+        await pool.query(
+          "SELECT to_regclass('health.sleep_open_conflict_event_idx') AS name",
+        )
+      ).rows[0]?.name;
+
+    await expectRepairedState();
+    expect(await readIndex()).toBe('health.sleep_open_conflict_event_idx');
+    await migrateAsOwner(sleepConflictDown);
+    try {
+      expect(await readIndex()).toBeNull();
+      await expectRepairedState();
+    } finally {
+      await migrateAsOwner(sleepConflictUp);
+    }
+    await expectRepairedState();
+    expect(await readIndex()).toBe('health.sleep_open_conflict_event_idx');
+    const permissions = await pool.query(
+      `SELECT relrowsecurity, relforcerowsecurity FROM pg_class
+         WHERE oid IN ('health.fact'::regclass, 'health.conflict'::regclass)`,
+    );
+    expect(permissions.rows).toEqual([
+      { relrowsecurity: true, relforcerowsecurity: true },
+      { relrowsecurity: true, relforcerowsecurity: true },
+    ]);
   });
 
   test('precision read grants and rollback protect live and historical exact evidence', async () => {

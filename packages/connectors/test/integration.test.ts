@@ -191,15 +191,6 @@ test('exact Manual sleep preserves distinct live profiles and corrects a binary6
       capture: expect.objectContaining({ profile: coarseProfile }),
     }),
   ]);
-  const conflicting = await writeFine({
-    ...input,
-    externalRecordId: 'exact-sleep-conflict',
-    valueText: '8.4999999999999999',
-  });
-  expect(conflicting).toMatchObject({
-    state: 'needs_review',
-    reason: 'value_conflict',
-  });
   const [tombstone] = manualRecords({
     ...base,
     externalRecordId: 'exact-sleep-ticks',
@@ -253,6 +244,14 @@ test('exact Manual sleep preserves distinct live profiles and corrects a binary6
   expect(changedFact.value.manualSleepCaptures).toMatchObject([
     { rawId: changed.rawId, capture: { profile: nextProfile } },
   ]);
+  const conflicting = await writeFine({
+    ...input,
+    externalRecordId: 'exact-sleep-conflict',
+  });
+  expect(conflicting).toMatchObject({
+    state: 'needs_review',
+    reason: 'value_conflict',
+  });
 });
 
 test('a new exact Manual version replaces a single Number-only support', async () => {
