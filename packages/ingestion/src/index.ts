@@ -144,11 +144,18 @@ async function liveSupport(
   other: boolean;
   all: Set<string>;
   remaining: Set<string>;
+  remainingConnectors: Set<string>;
 }> {
-  const support = await db.query<{ id: string; same: boolean }>(
-    `SELECT r.id, r.record_id=$3 AS same
+  const support = await db.query<{
+    id: string;
+    same: boolean;
+    connector_id: string;
+  }>(
+    `SELECT r.id, r.record_id=$3 AS same, s.connector_id
      FROM health.provenance p
      JOIN source.raw_record r ON r.id=p.raw_id AND r.person_id=p.person_id
+     JOIN source.record sr ON sr.id=r.record_id AND sr.person_id=r.person_id
+     JOIN source.source s ON s.id=sr.source_id AND s.person_id=sr.person_id
      WHERE p.person_id=$1 AND p.fact_id=$2
        AND r.operation='upsert'
        AND NOT EXISTS (
@@ -160,13 +167,13 @@ async function liveSupport(
        )`,
     [personId, factId, recordId, ignoreTombstoneId],
   );
+  const remaining = support.rows.filter((row) => !row.same);
   return {
     same: support.rows.some((row) => row.same),
-    other: support.rows.some((row) => !row.same),
+    other: remaining.length > 0,
     all: new Set(support.rows.map((row) => row.id)),
-    remaining: new Set(
-      support.rows.filter((row) => !row.same).map((row) => row.id),
-    ),
+    remaining: new Set(remaining.map((row) => row.id)),
+    remainingConnectors: new Set(remaining.map((row) => row.connector_id)),
   };
 }
 
@@ -175,14 +182,18 @@ async function markManualSleepSupportChanged(
   personId: string,
   factId: string,
   value: Quantity | null,
+  nextEpistemic: 'user_reported' | 'source_recorded' | null = null,
 ) {
   await db.query(
     `UPDATE health.fact
      SET value=COALESCE($3::jsonb, value),
+         epistemic=COALESCE($4, epistemic),
          verification_revision=verification_revision+1,
-         verification=CASE WHEN verification='user_verified' THEN 'unverified' ELSE verification END
-     WHERE person_id=$1 AND id=$2 AND concept_id='sleep_duration' AND epistemic='user_reported'`,
-    [personId, factId, value ? JSON.stringify(value) : null],
+         verification=CASE WHEN verification='user_verified' OR $4='user_reported' OR epistemic<>$4
+                           THEN 'unverified' ELSE verification END
+     WHERE person_id=$1 AND id=$2 AND concept_id='sleep_duration'
+       AND (epistemic='user_reported' OR (epistemic='source_recorded' AND $3::jsonb IS NOT NULL))`,
+    [personId, factId, value ? JSON.stringify(value) : null, nextEpistemic],
   );
 }
 
@@ -200,10 +211,55 @@ function sleepCaptures(value: unknown): SleepSupportCapture[] {
   );
 }
 
+function coversLiveSupports(
+  captures: SleepSupportCapture[],
+  live: ReadonlySet<string>,
+): boolean {
+  const capturedIds = new Set(captures.map(({ rawId }) => rawId));
+  return (
+    live.size > 0 &&
+    capturedIds.size === live.size &&
+    [...live].every((id) => capturedIds.has(id))
+  );
+}
+
+async function hasUnresolvedConflict(
+  db: PoolClient,
+  personId: string,
+  factId: string,
+) {
+  const conflict = await db.query(
+    "SELECT 1 FROM health.conflict WHERE person_id=$1 AND existing_fact_id=$2 AND state='unresolved' LIMIT 1",
+    [personId, factId],
+  );
+  return conflict.rows.length > 0;
+}
+
+async function survivingExternalSleepHours(
+  db: PoolClient,
+  personId: string,
+  live: ReadonlySet<string>,
+  originRawId: string,
+): Promise<number> {
+  // Reproject from an accepted external upsert, preferring the original support while it is live.
+  const source = await db.query<{ hours: unknown }>(
+    `SELECT payload #> '{payload,value,originalValue}' AS hours FROM source.raw_record
+     WHERE person_id=$1 AND id=ANY($2::uuid[]) AND payload #>> '{payload,value,originalUnit}'='h'
+     ORDER BY (id=$3) DESC, id LIMIT 1`,
+    [personId, [...live], originRawId],
+  );
+  const hours = source.rows[0]?.hours;
+  if (typeof hours !== 'number' || !Number.isFinite(hours))
+    throw new Error(
+      'Accepted external sleep support is missing its original hours',
+    );
+  return hours;
+}
+
 function updateCaptures(
   value: unknown,
   captures: SleepSupportCapture[],
-  remainingCount?: number,
+  projectCapturedHours = false,
 ): Quantity | null {
   const quantity = value as Quantity;
   if (!captures.length) {
@@ -214,7 +270,7 @@ function updateCaptures(
   }
   const updated = { ...quantity, manualSleepCaptures: captures };
   // Keep the existing Number until every live support can supply its replacement.
-  if (new Set(captures.map(({ rawId }) => rawId)).size === remainingCount) {
+  if (projectCapturedHours) {
     const { capture } = captures[0]!;
     const seconds = exactSleepSeconds(capture);
     if (
@@ -477,8 +533,8 @@ async function ingestRecord(
     await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
       `${record.personId}:event:${eventKey}`,
     ]);
-    const current = await db.query<Row>(
-      'SELECT id, concept_id, kind, value, effective, epistemic FROM health.fact WHERE person_id=$1 AND event_key=$2 AND state=$3 FOR UPDATE',
+    const current = await db.query<Row & { origin_raw_id: string }>(
+      'SELECT id, concept_id, kind, value, effective, origin_raw_id FROM health.fact WHERE person_id=$1 AND event_key=$2 AND state=$3 FOR UPDATE',
       [record.personId, eventKey, 'current'],
     );
     const fact = current.rows[0];
@@ -509,11 +565,41 @@ async function ingestRecord(
           const captures = sleepCaptures(fact.value).filter(({ rawId }) =>
             support.remaining.has(rawId),
           );
+          const onlyExactManualRemains =
+            support.remainingConnectors.size === 1 &&
+            support.remainingConnectors.has('manual') &&
+            coversLiveSupports(captures, support.remaining);
+          let value = updateCaptures(
+            fact.value,
+            captures,
+            onlyExactManualRemains,
+          );
+          const restoreExternal =
+            record.connectorId === 'manual' &&
+            !support.remainingConnectors.has('manual');
+          if (restoreExternal) {
+            const hours = await survivingExternalSleepHours(
+              db,
+              record.personId,
+              support.remaining,
+              fact.origin_raw_id,
+            );
+            value = {
+              ...(value ?? (fact.value as Quantity)),
+              originalValue: hours,
+              canonicalValue: hours,
+            };
+          }
           await markManualSleepSupportChanged(
             db,
             record.personId,
             fact.id,
-            updateCaptures(fact.value, captures, support.remaining.size),
+            value,
+            onlyExactManualRemains
+              ? 'user_reported'
+              : restoreExternal
+                ? 'source_recorded'
+                : null,
           );
         }
       }
@@ -593,26 +679,29 @@ async function ingestRecord(
         !support?.same ||
         support.other ||
         (incoming
-          ? captures.length > 0 &&
+          ? coversLiveSupports(captures, support.all) &&
             captures.every(({ capture }) =>
               isDeepStrictEqual(capture.profile, incoming.capture.profile),
             )
           : captures.length === 0);
-      const same =
+      const sameObservation =
         fact.concept_id === input.conceptId &&
         fact.kind === input.kind &&
         preciseAgreement &&
-        sameCaptureProfile &&
         sameCanonicalValue(fact.value, input.value) &&
         isDeepStrictEqual(fact.effective, input.effective);
-      if (same) {
+      // Keep a disputed observation on its factId when only capture metadata changes.
+      if (
+        sameObservation &&
+        (sameCaptureProfile ||
+          (await hasUnresolvedConflict(db, record.personId, fact.id)))
+      ) {
         await db.query(
           'INSERT INTO health.provenance (person_id, fact_id, raw_id, transformation) VALUES ($1,$2,$3,$4)',
           [record.personId, fact.id, rawId, 'm1-map-v1'],
         );
         if (sleep) {
-          if (incoming && fact.epistemic === 'user_reported')
-            captures.push(incoming);
+          if (incoming) captures.push(incoming);
           await markManualSleepSupportChanged(
             db,
             record.personId,

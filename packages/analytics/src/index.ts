@@ -1429,7 +1429,10 @@ function evaluateExactSleepChange(
       delta && weeklyWindows
         ? {
             ...magnitudeBase,
-            ...weeklyWindows,
+            // Keep independently fingerprinted evidence isolated between public branches.
+            ...(reference.status === 'verified'
+              ? structuredClone(weeklyWindows)
+              : weeklyWindows),
             status: enough ? ('at_or_above' as const) : ('below' as const),
             reasonCode: enough
               ? ('threshold_met' as const)

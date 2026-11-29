@@ -220,6 +220,31 @@ test.each([
   expect(decision.baselineDirection.reference?.facts).toHaveLength(28);
 });
 
+test('mutating exact magnitude evidence leaves baseline direction and its provenance intact', () => {
+  const facts = exactSeries('7', '8', '8.5');
+  const expected = evaluate(facts);
+  const decision = evaluate(facts);
+  const { magnitude, baselineDirection } = decision;
+  expect(magnitude).toMatchObject({
+    status: 'at_or_above',
+    deltaSeconds: { numerator: '1800', denominator: '1' },
+  });
+  expect(baselineDirection).toMatchObject({
+    status: 'away_from_above',
+    baselineSeconds: { numerator: '25200', denominator: '1' },
+  });
+  const current = magnitude.current!;
+  const previousFact = magnitude.previous!.facts[0]!;
+  expect(baselineDirection.reference?.facts).toContainEqual(previousFact);
+
+  current.medianSeconds.numerator = '1';
+  current.facts[0]!.factId = 'edited-current';
+  current.facts[0]!.supports[0]!.capture.original.valueText = '1';
+  previousFact.supports[0]!.capture.profile.step.numerator = '2';
+
+  expect(baselineDirection).toEqual(expected.baselineDirection);
+});
+
 test('exact direction uses the same even-count reference and is independent of magnitude', () => {
   const midpoint = evaluate(
     exactSeries(

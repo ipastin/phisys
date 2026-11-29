@@ -624,6 +624,258 @@ test('DB legacy proof is unavailable at its own window; explicit re-entry binds 
   );
 }, 60_000);
 
+test('DB an equal-value profile correction cannot bypass an unresolved sleep conflict', async () => {
+  const owner = await confirmedSeries((day) =>
+    day > 28 ? '7' : day > 21 ? '6.5' : '8',
+  );
+  const evaluate = () =>
+    sleepMeaningfulness(reader, owner.personId, exactRequest);
+  await expect(evaluate()).resolves.toMatchObject({
+    status: 'held',
+    diff: { deltaHours: 0.5, qualityStatus: 'sufficient' },
+    magnitude: { status: 'at_or_above' },
+  });
+  const disputed = exactNight(owner.personId, 32, '7');
+  await expect(
+    exactWriter({
+      ...disputed,
+      externalRecordId: 'disputed-entry',
+      valueText: '4',
+    }),
+  ).resolves.toMatchObject({ state: 'needs_review', reason: 'value_conflict' });
+  const revised = await syntheticSleepWriter(1)({ ...disputed, version: 2 });
+  expect(revised.state).toBe('duplicate');
+  const [current] = await readCurrentSleepFacts(
+    reader,
+    owner.personId,
+    disputed.effective.value,
+    '2026-02-02',
+  );
+  expect(current).toMatchObject({
+    id: owner.ids[31],
+    value: { canonicalValue: 7 },
+    has_unresolved_conflict: true,
+    verification: 'unverified',
+    precision: { status: 'unavailable', reason: 'support_mismatch' },
+  });
+  const preview = await verificationService.getRevision(
+    owner.token,
+    current!.id,
+  );
+  expect(preview.supports).toContainEqual(
+    expect.objectContaining({
+      rawId: revised.rawId,
+      capture: expect.objectContaining({
+        profile: expect.objectContaining({ id: 'synthetic-hours-1' }),
+      }),
+    }),
+  );
+  await expect(
+    verificationService.confirm(owner.token, preview),
+  ).rejects.toMatchObject({
+    code: 'revision_unavailable',
+  });
+  await expect(evaluate()).resolves.toMatchObject({
+    status: 'held',
+    magnitude: { status: 'unavailable', deltaSeconds: null },
+  });
+}, 60_000);
+
+test('DB exact Manual re-entry after mixed legacy supports permits a fresh confirmation', async () => {
+  const owner = await verificationOwner();
+  syntheticSupabase(new Map([[owner.token, owner.subject]]));
+  const input = exactNight(owner.personId, 1, '8.5');
+  const a = manualNight(owner.personId, input.effective.value, 8.5);
+  const b = { ...a, externalRecordId: 'second-legacy-entry' };
+  await importManualNight(a);
+  const second = await ingest(writer, b);
+  expect(second.state).toBe('duplicate');
+  const v2 = await exactWriter({ ...input, version: 2 });
+  expect(v2.state).toBe('duplicate');
+  const read = () =>
+    readCurrentSleepFacts(
+      reader,
+      owner.personId,
+      input.effective.value,
+      '2026-01-02',
+    );
+  const [mixed] = await read();
+  expect(mixed).toMatchObject({
+    supports: expect.arrayContaining([
+      expect.objectContaining({ rawId: second.rawId, version: 1 }),
+      expect.objectContaining({ rawId: v2.rawId, version: 2 }),
+    ]),
+    precision: { status: 'unavailable' },
+  });
+  await expect(
+    ingest(writer, { ...b, version: 2, operation: 'delete', payload: {} }),
+  ).resolves.toMatchObject({ state: 'imported' });
+  const [before] = await read();
+  const old = await verificationService.getRevision(owner.token, before!.id);
+  const v3 = await exactWriter({ ...input, version: 3 });
+  expect(v3.state).toBe('imported');
+  await expect(
+    verificationService.confirm(owner.token, old),
+  ).rejects.toMatchObject({
+    code: expect.stringMatching(/^(stale_revision|revision_unavailable)$/),
+  });
+  const [current] = await read();
+  expect(current!.id).not.toBe(before!.id);
+  expect(current).toMatchObject({
+    verification: 'unverified',
+    precision: { status: 'unavailable' },
+  });
+  const preview = await verificationService.getRevision(
+    owner.token,
+    current!.id,
+  );
+  await expect(
+    verificationService.confirm(owner.token, preview),
+  ).resolves.toEqual({
+    verification: 'user_verified',
+  });
+  const [verified] = await read();
+  expect(verified).toMatchObject({
+    verification: 'user_verified',
+    supports: [{ connectorId: 'manual', rawId: v3.rawId, version: 3 }],
+    precision: {
+      status: 'verified',
+      captures: [
+        {
+          rawId: v3.rawId,
+          capture: { original: { valueText: '8.5' } },
+        },
+      ],
+    },
+  });
+});
+
+test.each(['external', 'manual'] as const)(
+  'DB exact Manual support becomes verifiable after removing the external source, %s first',
+  async (first) => {
+    const owner = await verificationOwner();
+    syntheticSupabase(new Map([[owner.token, owner.subject]]));
+    const input = exactNight(owner.personId, 1, '8.5');
+    const externalHours = 8.500000000000002;
+    const external = {
+      ...manualNight(owner.personId, input.effective.value, externalHours),
+      connectorId: 'synthetic-external',
+    };
+    const read = () =>
+      readCurrentSleepFacts(
+        reader,
+        owner.personId,
+        input.effective.value,
+        '2026-01-02',
+      );
+    const initial =
+      first === 'manual'
+        ? await exactWriter(input)
+        : await ingest(writer, external);
+    if (initial.state !== 'imported' || !initial.factId)
+      throw new Error('Expected the initial synthetic sleep fact');
+    const old =
+      first === 'manual'
+        ? await confirmExact(owner.token, initial.factId)
+        : undefined;
+    const added =
+      first === 'manual'
+        ? await ingest(writer, external)
+        : await exactWriter(input);
+    expect(added.state).toBe('duplicate');
+    const manualRawId = first === 'manual' ? initial.rawId : added.rawId;
+    const [mixed] = await read();
+    expect(mixed).toMatchObject({
+      id: initial.factId,
+      value: {
+        canonicalValue: first === 'manual' ? 8.5 : externalHours,
+        manualSleepCaptures: [{ rawId: manualRawId }],
+      },
+      verification: 'unverified',
+      precision: { status: 'unavailable' },
+    });
+    expect(
+      mixed!.supports.map(({ connectorId }) => connectorId).sort(),
+    ).toEqual(['manual', 'synthetic-external']);
+    await expect(
+      verificationService.getRevision(owner.token, mixed!.id),
+    ).rejects.toMatchObject({
+      code: 'revision_unavailable',
+    });
+    await expect(
+      ingest(writer, {
+        ...external,
+        version: 2,
+        operation: 'delete',
+        payload: {},
+      }),
+    ).resolves.toMatchObject({ state: 'imported' });
+    const [remaining] = await read();
+    expect(remaining).toMatchObject({
+      id: initial.factId,
+      epistemic: 'user_reported',
+      value: { canonicalValue: 8.5, originalValue: 8.5 },
+      verification: 'unverified',
+      supports: [{ connectorId: 'manual', rawId: manualRawId, version: 1 }],
+      precision: { status: 'unavailable' },
+    });
+    const lineage = await admin.query(
+      'SELECT origin_raw_id FROM health.fact WHERE person_id=$1 AND id=$2',
+      [owner.personId, remaining!.id],
+    );
+    expect(lineage.rows).toEqual([{ origin_raw_id: initial.rawId }]);
+    if (old) {
+      await expect(
+        verificationService.confirm(owner.token, old),
+      ).rejects.toMatchObject({
+        code: expect.stringMatching(/^(stale_revision|revision_unavailable)$/),
+      });
+    }
+    const fresh = await confirmExact(owner.token, remaining!.id);
+    const [verified] = await read();
+    expect(verified).toMatchObject({
+      verification: 'user_verified',
+      precision: {
+        status: 'verified',
+        factId: fresh.factId,
+        revisionFingerprint: fresh.revision,
+        seconds: { numerator: '30600', denominator: '1' },
+        captures: [
+          { rawId: manualRawId, capture: { original: { valueText: '8.5' } } },
+        ],
+      },
+    });
+    const returned = await ingest(writer, { ...external, version: 3 });
+    expect(returned.state).toBe('duplicate');
+    await expect(
+      ingest(writer, {
+        ...manualNight(owner.personId, input.effective.value, 8.5, 2),
+        operation: 'delete',
+        payload: {},
+      }),
+    ).resolves.toMatchObject({ state: 'imported' });
+    const [externalOnly] = await read();
+    expect(externalOnly).toMatchObject({
+      id: initial.factId,
+      epistemic: 'source_recorded',
+      verification: 'unverified',
+      value: { canonicalValue: externalHours, originalValue: externalHours },
+      supports: [
+        {
+          rawId: returned.rawId,
+          connectorId: 'synthetic-external',
+          version: 3,
+        },
+      ],
+      precision: { status: 'unavailable' },
+    });
+    expect(externalOnly!.value).not.toHaveProperty('manualSleepCaptures');
+    await expect(
+      verificationService.getRevision(owner.token, initial.factId),
+    ).rejects.toMatchObject({ code: 'revision_unavailable' });
+  },
+);
+
 test('DB reader requires a matching current exact confirmation, digest and live supports', async () => {
   const owner = await verificationOwner();
   syntheticSupabase(new Map([[owner.token, owner.subject]]));
