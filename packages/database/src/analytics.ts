@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { setLocalCapabilityRole } from './transaction.js';
 
 export type SleepFactRow = {
   id: string;
@@ -52,9 +53,9 @@ export async function readCurrentSleepFacts(
   let rollbackFailure: Error | undefined;
   try {
     await db.query('BEGIN READ ONLY');
-    await db.query('SET LOCAL ROLE myphisys_analytics');
+    await setLocalCapabilityRole(db, 'analytics');
     await db.query("SELECT set_config('app.person_id', $1, true)", [personId]);
-    const result = await db.query<SleepFactRow>(
+    const facts = await db.query<SleepFactRow>(
       `SELECT f.id, f.value, f.effective, f.verification, f.epistemic,
               EXISTS (
                 SELECT 1 FROM health.conflict c
@@ -71,7 +72,7 @@ export async function readCurrentSleepFacts(
       [personId, startDate, endDateExclusive],
     );
     await db.query('COMMIT');
-    return result.rows;
+    return facts.rows;
   } catch (error) {
     try {
       await db.query('ROLLBACK');
