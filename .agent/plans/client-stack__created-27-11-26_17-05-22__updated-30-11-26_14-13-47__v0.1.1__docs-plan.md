@@ -1,10 +1,10 @@
 ---
 title: Phisys — решение о клиентском стеке и карта Markdown
 created: "27-11-26 17-05-22"
-updated: "27-11-26 17-10-14"
+updated: "30-11-26 14-13-47"
 timezone: Europe/Moscow
-version: "0.1.0"
-commit: "docs(plan): audit client stack documentation"
+version: "0.1.1"
+commit: "docs(stack): sync client documentation with brand roadmap"
 status: completed
 ---
 
@@ -14,7 +14,7 @@ status: completed
 
 27 ноября 2026 владелец выбрал Kotlin + Jetpack Compose для Android Personal Beta и нативный Swift для будущего iOS. Web Companion опирается на уже выбранные Next.js и TypeScript, React и общий Fastify API. ADR-171 фиксирует границы решения и альтернативы. Документирование не меняет готовность клиентов или milestone M2.
 
-Исходное дерево — [commit PR #19](https://github.com/ipastin/phisys/tree/b5a7cb1bae74dfbbaa8d82423fb14f5516cb3579). Новая ветка и PR строятся поверх него. Для проверки roadmap использован main на [3679cc0](https://github.com/ipastin/phisys/commit/3679cc0e206c5b6e8ec6e56f0c696e25a6121663); реализация из PR #18 имеет отдельный scope.
+Исходный аудит выполнен в [дереве PR #19 от 27 ноября](https://github.com/ipastin/phisys/tree/b5a7cb1bae74dfbbaa8d82423fb14f5516cb3579). Его срез roadmap опирался на [main после PR #17](https://github.com/ipastin/phisys/commit/3679cc0e206c5b6e8ec6e56f0c696e25a6121663).
 
 ## Выполнение и приёмка
 
@@ -47,7 +47,7 @@ status: completed
 | [.agent/plans/M2-step13-sleep-meaningfulness](M2-step13-sleep-meaningfulness__created-26-11-26_12-44-07__updated-27-11-26_14-41-45__v0.1.3__docs-plan.md) | Проверен. Содержательных изменений не требуется. |
 | [.agent/plans/M2.1-sleep-registry-quality](M2.1-sleep-registry-quality__created-16-10-26_00-21-10__updated-27-11-26_14-41-45__v0.1.5__docs-plan.md) | Проверен. Содержательных изменений не требуется. |
 | [.agent/plans/M2.2-sleep-baseline-trend](M2.2-sleep-baseline-trend__created-16-10-26_07-07-41__updated-27-11-26_14-41-45__v0.1.7__docs-plan.md) | Проверен. Содержательных изменений не требуется. |
-| [.agent/plans/Phisys-brand-roadmap](Phisys-brand-roadmap__created-27-11-26_14-42-30__updated-27-11-26_14-48-35__v0.1.0__docs-plan.md) | Проверен. Содержательных изменений не требуется. |
+| [.agent/plans/Phisys-brand-roadmap](Phisys-brand-roadmap__created-27-11-26_14-42-30__updated-30-11-26_13-58-00__v0.2.0__docs-plan.md) | Проверен. Содержательных изменений не требуется. |
 | [AGENTS.md](../../AGENTS.md) | Инструкции агентам и границы решения. |
 | [README.md](../../README.md) | Платформы и общий API для читателей проекта. |
 | [M0_ONBOARDING_AUDIT](../../docs/M0_ONBOARDING_AUDIT__created-15-10-26_12-28-44__updated-27-11-26_17-10-14__v0.3.4__docs-stack.md) | Обновлены ссылки и metadata. Исторические решения сохранены. |
@@ -112,6 +112,21 @@ status: completed
 
 ## Проверка решения
 
-Инвентарь воспроизводится из корня репозитория через `git ls-tree -r --name-only b5a7cb1bae74dfbbaa8d82423fb14f5516cb3579` с фильтром по расширению .md. В исходном дереве 64 документа, в новой редакции 65, включая эту карту. Содержание решения изменилось в 18 исходных документах.
+Инвентарь воспроизводится из корня репозитория через `git ls-tree -r --name-only b5a7cb1bae74dfbbaa8d82423fb14f5516cb3579` с фильтром по расширению .md. В исходном дереве 64 документа, в первой редакции #20 от 27 ноября — 65, включая эту карту. Содержание решения изменилось в 18 исходных документах.
 
 Локальная сверка 27 ноября 2026 года прошла для 64 строк инвентаря, 165 относительных ссылок и их Markdown-якорей, 24 ссылочных объектов в истории Git, 18 и 28 файлов двух manifests, metadata изменённых файлов, последовательных ADR-001–171 и INV-001–031. Результат CI привязан к итоговому commit в PR. Проверки на устройстве и в браузере потребуют реализации клиентов.
+
+## Синхронизация 30 ноября
+
+В рабочем дереве объединены [исходный head #20](https://github.com/ipastin/phisys/commit/acfb57d8fdcbda5c7ddbed62d65f66da68f0fa74) и [обновлённый head #19](https://github.com/ipastin/phisys/commit/6b0ffa9066df1369c7bc5fad756b8b2066cb7f54). README и source index сохраняют Project Spec 0.5.0, Product Design Spec 0.3.0 и статус реализации из #19. В карте восстановлена ссылка на [план бренда и roadmap](Phisys-brand-roadmap__created-27-11-26_14-42-30__updated-30-11-26_13-58-00__v0.2.0__docs-plan.md). Source index ведёт на новый путь к [истории подтверждения сна](M2-manual-sleep-verification__created-27-11-26_12-15-26__updated-30-11-26_13-45-27__v0.1.5__docs-plan.md).
+
+PR #18 уже в main. Точная проверка сравнения недель остаётся в draft #21, Meaningfulness — `held`, Step 14 впереди. Android, Web Companion и iOS по-прежнему в плане, в утверждённом порядке.
+
+Проверки выполнены 30-11-26 14-13-47 по Europe/Moscow из корня репозитория на дереве интеграции поверх `acfb57d` и `6b0ffa9`.
+
+| Проверка | Результат |
+| --- | --- |
+| Локальные ссылки Markdown и доступные для статической сверки якоря | `pass`. Проверены 66 Markdown-файлов, 171 локальная ссылка, 13 якорей и 29 зафиксированных Git-ссылок. |
+| Project Spec и Product Design Spec | `pass`. Сверены 18 и 28 файлов manifests, metadata, ссылки обеих README, 171 ADR и 31 invariant. |
+| Roadmap, SVG, Excalidraw и HTML | `pass`. Все три файла совпадают с head #19. |
+| CI итогового опубликованного head | `not_run` в локальном аудите. Результат появится в [проверках draft PR #20](https://github.com/ipastin/phisys/pull/20/checks). |
