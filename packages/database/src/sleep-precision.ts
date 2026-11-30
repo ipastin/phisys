@@ -6,7 +6,7 @@ import {
   type ExactFraction,
   type ManualSleepCapture,
   type SleepSupportCapture,
-} from '@myphisys/health-core';
+} from '@phisys/health-core';
 import type { SleepFactRow } from './analytics.js';
 
 export const exactSleepVerificationPolicy =

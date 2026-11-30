@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ManualSleepCapture } from '@myphisys/health-core';
+import type { ManualSleepCapture } from '@phisys/health-core';
 import type { Pool, PoolClient } from 'pg';
 import { activeSleepSupports, type SleepFactRow } from './analytics.js';
 import {
@@ -8,7 +8,7 @@ import {
   localSleepDate,
   sleepPrecisionDigest,
 } from './sleep-precision.js';
-import { withTransaction } from './transaction.js';
+import { setLocalCapabilityRole, withTransaction } from './transaction.js';
 
 const policyVersion = 'manual-sleep-verification-v1';
 const factUuid =
@@ -214,7 +214,7 @@ export function createSleepVerificationService(
     );
 
     return withTransaction(pool, async (db) => {
-      await db.query('SET LOCAL ROLE myphisys_sleep_verifier');
+      await setLocalCapabilityRole(db, 'sleep_verifier');
       await db.query(
         "SELECT set_config('app.verification_issuer', $1, true), set_config('app.verification_subject', $2, true)",
         [issuer, subject],

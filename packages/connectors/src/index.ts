@@ -3,7 +3,7 @@ import {
   type SleepCaptureProfile,
   type SleepOriginal,
   type SourceRecord,
-} from '@myphisys/ingestion';
+} from '@phisys/ingestion';
 
 type ManualBase = {
   personId: string;

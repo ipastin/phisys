@@ -4,12 +4,12 @@ import {
   sleepPrecisionDigest,
   type Pool,
   type SleepFactRow,
-} from '@myphisys/database';
+} from '@phisys/database';
 import {
   captureManualSleep,
   exactSleepSeconds,
   type Quantity,
-} from '@myphisys/health-core';
+} from '@phisys/health-core';
 import {
   evaluateSleepMeaningfulness,
   evaluateSleepMetricStatePair,
@@ -963,6 +963,8 @@ test('runtime derives both analyses after one scoped read and rejects substitute
     const originalRequest = { ...request };
     const facts = series();
     const query = vi.fn(async (...[sql]: [string, unknown[]?]) => {
+      if (sql.includes('FROM pg_catalog.pg_policies'))
+        return { rows: [{ role_name: 'phisys_analytics' }] };
       if (sql.includes('FROM health.fact f')) {
         request.startDate = '2026-01-30';
         return { rows: facts };

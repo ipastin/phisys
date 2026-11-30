@@ -5,7 +5,7 @@ import {
   withPerson,
   type Pool,
   type PoolClient,
-} from '@myphisys/database';
+} from '@phisys/database';
 import {
   captureManualSleep,
   compareExact,
@@ -23,7 +23,7 @@ import {
   type SleepOriginal,
   type SleepSupportCapture,
   type TemporalValue,
-} from '@myphisys/health-core';
+} from '@phisys/health-core';
 
 export type { SleepCaptureProfile, SleepOriginal };
 

@@ -1,5 +1,5 @@
 {
-  "name": "@myphisys/database",
+  "name": "@phisys/database",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -14,7 +14,7 @@
     "migrate:down": "node dist/migrate.js down"
   },
   "dependencies": {
-    "@myphisys/health-core": "workspace:*",
+    "@phisys/health-core": "workspace:*",
     "pg": "8.16.3"
   },
   "devDependencies": {

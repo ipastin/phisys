@@ -1,4 +1,4 @@
-import { captureManualSleep } from '@myphisys/health-core';
+import { captureManualSleep } from '@phisys/health-core';
 import { expect, test } from 'vitest';
 import { inspectSleepCaptures } from '../src/sleep-precision.js';
 

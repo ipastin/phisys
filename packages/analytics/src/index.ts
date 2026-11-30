@@ -6,14 +6,14 @@ import {
   type Pool,
   type SleepFactRow,
   type VerifiedSleepPrecision,
-} from '@myphisys/database';
+} from '@phisys/database';
 import {
   compareExact,
   meanExact,
   subtractExact,
   type ExactFraction,
   type ManualSleepCapture,
-} from '@myphisys/health-core';
+} from '@phisys/health-core';
 
 export type MetricDefinition = {
   readonly id: 'sleep_duration';

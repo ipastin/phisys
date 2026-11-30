@@ -4,6 +4,7 @@ import {
   type SleepPrecision,
   type SleepPrecisionAudit,
 } from './sleep-precision.js';
+import { setLocalCapabilityRole } from './transaction.js';
 
 export type SleepFactRow = {
   id: string;
@@ -59,7 +60,7 @@ export async function readCurrentSleepFacts(
   let rollbackFailure: Error | undefined;
   try {
     await db.query('BEGIN READ ONLY');
-    await db.query('SET LOCAL ROLE myphisys_analytics');
+    await setLocalCapabilityRole(db, 'analytics');
     await db.query("SELECT set_config('app.person_id', $1, true)", [personId]);
     const result = await db.query<
       SleepFactRow & { precision_audit?: SleepPrecisionAudit | null }
