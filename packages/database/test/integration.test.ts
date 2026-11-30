@@ -1,5 +1,8 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Pool } from 'pg';
 import { captureManualSleep } from '@phisys/health-core';
 import { beforeAll, afterAll, describe, expect, test, vi } from 'vitest';
@@ -65,6 +68,67 @@ async function migrateAsOwner(...migrations: string[]) {
   } finally {
     client.release(true);
   }
+}
+
+async function runMigrateUpAsOwner() {
+  const url = new URL(process.env.DATABASE_URL!);
+  const options = url.searchParams.get('options') ?? '';
+  url.searchParams.set(
+    'options',
+    `${options} -c role=phisys_test_migration_owner`.trim(),
+  );
+  await promisify(execFile)(
+    process.execPath,
+    [fileURLToPath(new URL('../src/migrate.ts', import.meta.url)), 'up'],
+    { env: { ...process.env, DATABASE_URL: url.toString() } },
+  );
+}
+
+const auditReadColumns =
+  'person_id, fact_id, from_revision, policy_version, revision_fingerprint, precision_digest';
+
+async function expectPrecisionBindings(
+  reader: 'phisys' | 'myphisys',
+  verifier: 'phisys' | 'myphisys',
+) {
+  const grants = await pool.query(`SELECT capability, column_name, family
+    FROM (VALUES
+      ('analytics', 'health.fact', 'verification_revision', 'SELECT'),
+      ('sleep_verifier', 'health.sleep_verification_event', 'precision_digest', 'INSERT')
+    ) AS grants(capability, table_name, column_name, permission)
+    CROSS JOIN (VALUES ('phisys'), ('myphisys')) AS roles(family)
+    WHERE has_column_privilege(family || '_' || capability, table_name, column_name, permission)
+    UNION ALL
+    SELECT 'analytics', column_name, family
+    FROM unnest(string_to_array('${auditReadColumns}', ', ')) AS columns(column_name)
+    CROSS JOIN (VALUES ('phisys'), ('myphisys')) AS roles(family)
+    WHERE has_column_privilege(
+      family || '_analytics', 'health.sleep_verification_event', column_name, 'SELECT'
+    )`);
+  expect(grants.rows).toHaveLength(8);
+  expect(grants.rows).toEqual(
+    expect.arrayContaining([
+      ...`verification_revision, ${auditReadColumns}`
+        .split(', ')
+        .map((column_name) => ({
+          capability: 'analytics',
+          column_name,
+          family: reader,
+        })),
+      {
+        capability: 'sleep_verifier',
+        column_name: 'precision_digest',
+        family: verifier,
+      },
+    ]),
+  );
+  expect(
+    (
+      await pool.query(`SELECT roles::text[] FROM pg_policies
+        WHERE schemaname='health' AND tablename='sleep_verification_event'
+          AND policyname='person_scope_analytics'`)
+    ).rows,
+  ).toEqual([{ roles: [`${reader}_analytics`] }]);
 }
 
 beforeAll(async () => {
@@ -429,7 +493,7 @@ describe('M1 PostgreSQL foundation', () => {
     checkSleepConflictRepair,
   );
 
-  test('precision read grants and rollback protect live and historical exact evidence', async () => {
+  test('migrate up repairs historical precision grants and rollback protects exact evidence', async () => {
     const personId = uuidv7();
     const otherPerson = uuidv7();
     const rawId = await seedRaw(personId, 'manual');
@@ -452,6 +516,45 @@ describe('M1 PostgreSQL foundation', () => {
        FROM (VALUES (0), (1)) AS generations(revision)`,
       [personId, factId, subject, exactSleepVerificationPolicy],
     );
+
+    await pool.query(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'myphisys_analytics') THEN
+        CREATE ROLE myphisys_analytics NOLOGIN;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'myphisys_sleep_verifier') THEN
+        CREATE ROLE myphisys_sleep_verifier NOLOGIN;
+      END IF;
+    END $$`);
+    await expectPrecisionBindings('phisys', 'phisys');
+    // Reproduce the original 0004 grants and policy target over the existing columns.
+    await migrateAsOwner(`BEGIN;
+      REVOKE INSERT (precision_digest) ON health.sleep_verification_event FROM phisys_sleep_verifier;
+      REVOKE SELECT (verification_revision) ON health.fact FROM phisys_analytics;
+      REVOKE SELECT (${auditReadColumns}) ON health.sleep_verification_event FROM phisys_analytics;
+      GRANT INSERT (precision_digest) ON health.sleep_verification_event TO myphisys_sleep_verifier;
+      GRANT SELECT (verification_revision) ON health.fact TO myphisys_analytics;
+      GRANT SELECT (${auditReadColumns}) ON health.sleep_verification_event TO myphisys_analytics;
+      ALTER POLICY person_scope_analytics ON health.sleep_verification_event TO myphisys_analytics;
+    COMMIT;`);
+    await expectPrecisionBindings('myphisys', 'myphisys');
+    const readEvidence = async () =>
+      (
+        await pool.query(
+          `SELECT f.verification, f.verification_revision, to_jsonb(e) AS audit
+           FROM health.fact f JOIN health.sleep_verification_event e ON e.fact_id=f.id
+           WHERE f.id=$1 ORDER BY e.from_revision`,
+          [factId],
+        )
+      ).rows;
+    const originalEvidence = await readEvidence();
+    for (const attempt of [1, 2]) {
+      await runMigrateUpAsOwner();
+      await expectPrecisionBindings('phisys', 'phisys');
+      expect(await readEvidence(), `migrate up attempt ${attempt}`).toEqual(
+        originalEvidence,
+      );
+    }
+
     expect(
       (
         await pool.query(
@@ -575,21 +678,24 @@ describe('M1 PostgreSQL foundation', () => {
       'ALTER POLICY person_scope_sleep_verifier ON health.sleep_verification_event TO phisys_sleep_verifier',
       precisionUp,
     );
-    const mixedGrant = () =>
-      pool.query(`SELECT
-        has_column_privilege('myphisys_analytics', 'health.fact', 'verification_revision', 'SELECT') AS legacy_analytics,
-        has_column_privilege('phisys_sleep_verifier', 'health.sleep_verification_event', 'precision_digest', 'INSERT') AS fresh_verifier,
-        has_column_privilege('myphisys_sleep_verifier', 'health.sleep_verification_event', 'precision_digest', 'INSERT') AS legacy_verifier`);
-    expect((await mixedGrant()).rows).toEqual([
-      { legacy_analytics: true, fresh_verifier: true, legacy_verifier: false },
-    ]);
+    await expectPrecisionBindings('myphisys', 'phisys');
+    await migrateAsOwner(precisionDown);
+    expect(
+      (
+        await pool.query(
+          "SELECT has_column_privilege('myphisys_analytics', 'health.fact', 'verification_revision', 'SELECT') AS allowed",
+        )
+      ).rows,
+    ).toEqual([{ allowed: false }]);
     await migrateAsOwner(
-      precisionDown,
+      precisionUp,
       'ALTER POLICY person_scope_sleep_verifier ON health.fact TO myphisys_sleep_verifier',
       'ALTER POLICY person_scope_sleep_verifier ON health.sleep_verification_event TO myphisys_sleep_verifier',
-      precisionUp,
       sleepConflictUp,
     );
+    await expectPrecisionBindings('myphisys', 'phisys');
+    await runMigrateUpAsOwner();
+    await expectPrecisionBindings('myphisys', 'myphisys');
     await checkSleepConflictRepair();
     await pool.query(`DO $$ BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'phisys_test_legacy_reader') THEN
