@@ -1,10 +1,10 @@
 ---
 title: Phisys — Source of Truth
 created: "15-10-26 09-37-26"
-updated: "27-11-26 14-41-45"
+updated: "30-11-26 13-45-27"
 timezone: Europe/Moscow
-version: "0.2.20"
-commit: "docs(brand): adopt Phisys project naming"
+version: "0.2.21"
+commit: "docs(roadmap): refresh M2 delivery status"
 status: proposed
 ---
 
@@ -29,19 +29,23 @@ repository — [ipastin/phisys](https://github.com/ipastin/phisys); выбран
 
 ## Состояние разработки и дизайна
 
-Срез на 27 ноября 2026 года по [проверенному main](https://github.com/ipastin/phisys/commit/3679cc0e206c5b6e8ec6e56f0c696e25a6121663). [Вся карта, шаги 00–39 и платформы](roadmap/phisys-roadmap.svg) · [Редактировать в Excalidraw](roadmap/phisys-roadmap.excalidraw).
+Срез на 30 ноября 2026 года по [проверенному main](https://github.com/ipastin/phisys/commit/1eeee613de434a6cd79948cd29542222d8c7c6c5). [Вся карта, шаги 00–39 и платформы](roadmap/phisys-roadmap.svg) · [Краткая карта (HTML)](roadmap/phisys-roadmap-steps.html) · [Редактировать в Excalidraw](roadmap/phisys-roadmap.excalidraw).
 
 | Шаги | Состояние | Ближайший наблюдаемый результат |
 | --- | --- | --- |
 | 00–07 · M0–M1 | В main в согласованном объёме. CI, PostgreSQL, provenance, ручной ввод и воспроизводимые synthetic fixtures. | Запись проходит от источника до проверенной схемы. |
 | 08–11 · M2 | Реализованы для длительности сна. | Оценка качества, личная база сравнения, сравнение недель. |
-| 12–13 · M2 | Частично. Сравнение состояния сна и устойчивость отклонения. Все кандидаты остаются `held`. | Определить, когда изменение достойно карточки и почему. |
+| 12–13 · M2 | Частично. Сравнение состояния сна, устойчивость отклонения и подтверждение версий ручных записей о сне. Все кандидаты остаются `held`. | Определить, когда изменение достойно карточки и почему. |
 | 14 · M2 | Впереди. | Сервис What Changed возвращает обоснованный результат без LLM. |
 | 15–19 · M3 | Впереди. | Android Today, детали, Timeline и Health Connect замыкают первый сквозной сценарий. |
 | 20–30 · M4 | Впереди. | Проверяемый импорт PDF и AI-объяснения с источниками и подтверждением записи. |
 | 31–39 · M5 | Впереди. Отдельные базовые проверки уже есть. | Безопасность, аудит, evals, экспорт/удаление и выпуск Personal Beta. |
 
-[PR #18](https://github.com/ipastin/phisys/pull/18) добавляет подтверждение и отзыв версии ручной записи о сне. На дату среза это отдельный draft с успешным CI. Порог показа пользователю и проверка на реальных данных остаются открытыми. Web Companion запланирован после Android Personal Beta, как первая следующая платформа.
+После [мержа PR #18](https://github.com/ipastin/phisys/pull/18) backend позволяет владельцу подтвердить или отозвать конкретную версию ручной записи о сне и сохраняет решение в audit trail. [CI merge-коммита](https://github.com/ipastin/phisys/actions/runs/46179332641) прошёл на synthetic fixtures.
+
+Для точного сравнения проверяется, достигает ли абсолютная разница медиан двух недель подтверждённых ручных записей о сне 1800 секунд. Результат используется во внутреннем evidence. [Draft PR #21](https://github.com/ipastin/phisys/pull/21)
+
+Meaningfulness остаётся `held`, Step 14 впереди. Порог показа пользователю и калибровка на реальных данных остаются открытыми. Первая следующая платформа после Android Personal Beta — Web Companion.
 
 | UX/UI | Что описано в Design Pack | Готовность к handoff |
 | --- | --- | --- |
@@ -133,3 +137,4 @@ M5 Hardening: provenance/audit/security/evals/export/delete → Personal Beta ga
 - [M0 implementation evidence](../.agent/plans/M0-foundation-implementation__created-15-10-26_15-09-12__updated-27-11-26_14-41-45__v0.2.5__docs-plan.md) — выполнение после отдельной команды владельца; локальные checks, PR CI и принятые владельцем исключения.
 - [M1 approved ExecPlan](../.agent/plans/M1-health-data-pipeline__created-15-10-26_18-06-16__updated-27-11-26_14-41-45__v0.2.1__docs-plan.md) — утверждённые D1–D3 и Steps 03–07; импортирован из отдельной плановой ветки без изменения исходного approval.
 - [M1 implementation evidence](../.agent/plans/M1-implementation__created-15-10-26_18-31-17__updated-27-11-26_14-41-45__v0.2.4__docs-plan.md) — M1.0 schema/contract assertions, локальные проверки, PR review corrections и ограничения; PR CI фиксируется на точном head.
+- [M2 Manual sleep verification](../.agent/plans/M2-manual-sleep-verification__created-27-11-26_12-15-26__updated-30-11-26_13-45-27__v0.1.5__docs-plan.md) — разрешение, synthetic evidence и статус после мержа PR #18.

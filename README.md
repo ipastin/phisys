@@ -39,8 +39,10 @@ The first beta is planned for **Android**, as the main place to connect health d
 ## What exists today
 
 - A TypeScript monorepo with architecture checks and CI.
-- A PostgreSQL-backed health data foundation, canonical validation, provenance-aware ingestion, and a manual input connector.
+- A PostgreSQL-backed health data foundation, canonical validation, provenance-aware ingestion, and a manual input connector. The backend lets an authenticated owner confirm or revoke a specific revision of a manually entered sleep record and retains an audit trail. [PR #18](https://github.com/ipastin/phisys/pull/18)
 - Deterministic `sleep_duration` quality, baseline/trend, and adjacent-period comparison. The sleep analysis also records evidence of persistent change. All candidates are currently held internally. Insufficient data has its own status.
+
+Exact comparison of verified manual entries is under review. [Draft PR #21](https://github.com/ipastin/phisys/pull/21)
 
 The user interface, Health Connect integration, lab PDF import, complete `What Changed` experience, and AI-assisted exploration are **planned**, not available from this repository's `main` branch. The committed test fixtures use synthetic health data.
 
@@ -80,8 +82,8 @@ No license file is currently included in this repository.
 
 <!--
 created: "15-10-26 10-56-12"
-updated: "27-11-26 15-21-36"
+updated: "30-11-26 13-45-27"
 timezone: Europe/Moscow
-version: "0.2.3"
-commit: "docs(roadmap): add HTML overview"
+version: "0.2.4"
+commit: "docs(roadmap): refresh M2 delivery status"
 -->

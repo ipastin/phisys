@@ -5,12 +5,11 @@ DECLARE
   tab text;
   analytics_role name;
 BEGIN
-  SELECT role_name INTO STRICT analytics_role
+  SELECT roles[1] INTO STRICT analytics_role
     FROM pg_catalog.pg_policies
-    CROSS JOIN LATERAL unnest(roles) AS policy_role(role_name)
     WHERE schemaname = 'health' AND tablename = 'fact'
-      AND policyname = 'person_scope_analytics'
-      AND role_name IN ('phisys_analytics', 'myphisys_analytics');
+      AND policyname = 'person_scope_analytics' AND cardinality(roles) = 1
+      AND roles[1] IN ('phisys_analytics', 'myphisys_analytics');
 
   FOREACH tab IN ARRAY ARRAY[
     'health.fact', 'health.provenance', 'health.conflict',
