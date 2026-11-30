@@ -659,6 +659,74 @@ describe('M1 PostgreSQL foundation', () => {
     ]);
   });
 
+  test('migrate up restores a direct column grant even when analytics inherits SELECT', async () => {
+    const sourceRole = `phisys_test_select_${randomUUID().replaceAll('-', '')}`;
+    const direct = {
+      relation: 'health.fact',
+      column: 'verification_revision',
+      grantee: 'phisys_analytics',
+      privilege: 'SELECT',
+    };
+    const readAcls = async () =>
+      (
+        await pool.query(`SELECT a.xmin::text AS row_version, jsonb_build_object(
+            'relation', a.attrelid::regclass::text, 'column', a.attname,
+            'grantee', x.grantee::regrole::text, 'grantor', x.grantor::regrole::text,
+            'privilege', x.privilege_type, 'grantable', x.is_grantable) AS acl
+          FROM pg_catalog.pg_attribute a
+          CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
+          WHERE a.attrelid IN ('health.fact'::regclass, 'health.sleep_verification_event'::regclass)
+          ORDER BY a.attrelid, a.attnum, x.grantee, x.grantor, x.privilege_type`)
+      ).rows;
+    const canSelect = async () =>
+      (
+        await pool.query<{ allowed: boolean }>(`SELECT has_column_privilege(
+          'phisys_analytics', 'health.fact', 'verification_revision', 'SELECT') AS allowed`)
+      ).rows[0]?.allowed;
+
+    await pool.query(`CREATE ROLE ${sourceRole} NOLOGIN`);
+    try {
+      await migrateAsOwner(`
+        REVOKE SELECT (verification_revision) ON health.fact FROM phisys_analytics;
+        GRANT SELECT (verification_revision) ON health.fact TO ${sourceRole};
+        GRANT SELECT (person_id) ON health.sleep_verification_event TO ${sourceRole} WITH GRANT OPTION;`);
+      expect(await canSelect()).toBe(false);
+      await pool.query(`GRANT ${sourceRole} TO phisys_analytics`);
+      expect(await canSelect()).toBe(true);
+      const before = (await readAcls()).map((row) => row.acl);
+      expect(before).not.toContainEqual(expect.objectContaining(direct));
+      expect(before).toContainEqual({
+        relation: 'health.sleep_verification_event',
+        column: 'person_id',
+        grantee: sourceRole,
+        grantor: 'phisys_test_migration_owner',
+        privilege: 'SELECT',
+        grantable: true,
+      });
+
+      await runMigrateUpAsOwner();
+      const repaired = await readAcls();
+      const grants = repaired.map((row) => row.acl);
+      expect(grants).toContainEqual({
+        ...direct,
+        grantor: 'phisys_test_migration_owner',
+        grantable: false,
+      });
+      expect(grants).toHaveLength(before.length + 1);
+      expect(grants).toEqual(expect.arrayContaining(before));
+
+      await runMigrateUpAsOwner();
+      // xmin detects an unnecessary rewrite even if the privileges stay the same.
+      expect(await readAcls()).toEqual(repaired);
+    } finally {
+      await migrateAsOwner(`
+        GRANT SELECT (verification_revision) ON health.fact TO phisys_analytics;
+        REVOKE SELECT (verification_revision) ON health.fact FROM ${sourceRole};
+        REVOKE SELECT (person_id) ON health.sleep_verification_event FROM ${sourceRole};`);
+      await pool.query(`DROP ROLE ${sourceRole}`);
+    }
+  });
+
   test('legacy verifier and analytics use the database bindings when new roles exist in the cluster', async () => {
     // Recreate the legacy foundation names while keeping cluster-wide Phisys roles.
     const legacyFoundation = up.replace(
