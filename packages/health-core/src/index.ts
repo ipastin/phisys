@@ -1,3 +1,9 @@
+import {
+  decodeSleepCapture,
+  type SleepSupportCapture,
+} from './sleep-precision.js';
+export * from './sleep-precision.js';
+
 export type TemporalValue =
   | { kind: 'instant'; value: string }
   | { kind: 'local_date'; value: string }
@@ -11,6 +17,7 @@ export type Quantity = {
   canonicalValue?: number;
   canonicalUnit?: string;
   conversion?: string;
+  manualSleepCaptures?: SleepSupportCapture[];
 };
 
 export type FactValue =
@@ -147,6 +154,29 @@ export function validateCanonical(input: CanonicalInput): CanonicalInput {
         'unsupported_unit',
         'Unit is not allowlisted for this concept',
       );
+    const captures = input.value.manualSleepCaptures;
+    if (captures !== undefined) {
+      const hours = input.value.originalValue;
+      if (
+        input.conceptId !== 'sleep_duration' ||
+        input.effective.kind !== 'local_date' ||
+        input.epistemic !== 'user_reported' ||
+        !Array.isArray(captures) ||
+        captures.length === 0 ||
+        captures.some(
+          (entry) =>
+            !entry ||
+            typeof entry.rawId !== 'string' ||
+            !entry.rawId ||
+            !decodeSleepCapture(entry.capture, hours),
+        ) ||
+        new Set(captures.map(({ rawId }) => rawId)).size !== captures.length
+      )
+        throw new DomainError(
+          'invalid_value',
+          'Invalid Manual sleep capture projection',
+        );
+    }
     if (input.conceptId === 'weight' && input.value.originalUnit === 'lb') {
       input.value.canonicalValue = input.value.originalValue * 0.45359237;
       input.value.canonicalUnit = 'kg';

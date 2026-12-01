@@ -14,6 +14,7 @@
     "migrate:down": "node dist/migrate.js down"
   },
   "dependencies": {
+    "@phisys/health-core": "workspace:*",
     "pg": "8.16.3"
   },
   "devDependencies": {

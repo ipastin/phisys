@@ -7,6 +7,12 @@ export type { PoolClient } from 'pg';
 export { readCurrentSleepFacts } from './analytics.js';
 export type { SleepFactRow } from './analytics.js';
 export {
+  exactSleepVerificationPolicy,
+  sleepPrecisionDigest,
+  validateSleepPrecision,
+  type VerifiedSleepPrecision,
+} from './sleep-precision.js';
+export {
   createSleepVerificationService,
   SleepVerificationError,
   type ManualSleepRevision,

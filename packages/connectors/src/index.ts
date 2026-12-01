@@ -1,4 +1,9 @@
-import type { SourceRecord } from '@phisys/ingestion';
+import {
+  createManualSleepIngestor,
+  type SleepCaptureProfile,
+  type SleepOriginal,
+  type SourceRecord,
+} from '@phisys/ingestion';
 
 type ManualBase = {
   personId: string;
@@ -8,6 +13,14 @@ type ManualBase = {
   effective: SourceRecord['payload']['effective'];
   eventKey?: string;
 };
+
+export type ManualSleepInput = ManualBase &
+  SleepOriginal & {
+    type: 'observation';
+    conceptId: 'sleep_duration';
+    unit: 'h';
+    value?: never;
+  };
 
 export type ManualInput = ManualBase &
   (
@@ -33,7 +46,43 @@ export type ManualInput = ManualBase &
     | { type: 'delete'; recordType: 'single' | 'blood_pressure' }
   );
 
-export function manualRecords(input: ManualInput): SourceRecord[] {
+const sleepInputKeys = new Set([
+  'type',
+  'conceptId',
+  'unit',
+  'personId',
+  'externalRecordId',
+  'version',
+  'recordedAt',
+  'effective',
+  'eventKey',
+  'valueText',
+  'ticksText',
+]);
+
+function isExactInput(
+  input: ManualInput | ManualSleepInput,
+): input is ManualSleepInput {
+  return 'valueText' in input || 'ticksText' in input;
+}
+
+export function createManualSleepWriter(
+  pool: Parameters<typeof createManualSleepIngestor>[0],
+  profile?: SleepCaptureProfile,
+) {
+  const write = createManualSleepIngestor(pool, profile);
+  return async (input: ManualSleepInput) => {
+    const record = manualRecords(input)[0]!;
+    const original = record.payload.manualSleepCapture?.original;
+    if (!original)
+      throw new Error('An exact Manual sleep original is required');
+    return write(record, original);
+  };
+}
+
+export function manualRecords(
+  input: ManualInput | ManualSleepInput,
+): SourceRecord[] {
   const base = {
     personId: input.personId,
     connectorId: 'manual',
@@ -41,6 +90,39 @@ export function manualRecords(input: ManualInput): SourceRecord[] {
     recordedAt: input.recordedAt,
     ...(input.eventKey ? { eventKey: input.eventKey } : {}),
   };
+  if (isExactInput(input)) {
+    const hasValue = 'valueText' in input;
+    if (
+      Object.keys(input).some((key) => !sleepInputKeys.has(key)) ||
+      input.type !== 'observation' ||
+      input.conceptId !== 'sleep_duration' ||
+      input.unit !== 'h' ||
+      input.effective?.kind !== 'local_date' ||
+      hasValue === 'ticksText' in input ||
+      typeof (hasValue ? input.valueText : input.ticksText) !== 'string'
+    )
+      throw new Error(
+        'Exact Manual sleep requires one original and a local date',
+      );
+    return [
+      {
+        ...base,
+        externalRecordId: input.externalRecordId,
+        operation: 'upsert',
+        payload: {
+          conceptId: 'sleep_duration',
+          kind: 'observation',
+          effective: input.effective,
+          manualSleepCapture: {
+            mode: hasValue ? 'decimal_hours' : 'ticks',
+            original: hasValue
+              ? { valueText: input.valueText! }
+              : { ticksText: input.ticksText! },
+          },
+        },
+      },
+    ];
+  }
   if (input.type === 'delete') {
     if (input.recordType === 'blood_pressure')
       return ['systolic', 'diastolic'].map((component) => ({

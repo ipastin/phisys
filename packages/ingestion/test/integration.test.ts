@@ -655,3 +655,82 @@ describe('M1 ingestion contract', () => {
     ).toBe(1);
   }, 120_000);
 });
+
+test('generic ingestion quarantines untrusted exact sleep envelopes and projections', async () => {
+  const record = measurement({
+    externalRecordId: 'generic-exact-spoof',
+    eventKey: 'generic-exact-spoof',
+    payload: {
+      conceptId: 'sleep_duration',
+      kind: 'observation',
+      effective: { kind: 'local_date', value: '2026-01-01' },
+      value: { kind: 'quantity', originalValue: 8.5, originalUnit: 'h' },
+      manualSleepCapture: {
+        mode: 'decimal_hours',
+        original: { valueText: '8.5' },
+        profile: {
+          id: 'untrusted',
+          version: '1',
+          unit: 'h',
+          step: { numerator: '1', denominator: '10' },
+          mode: 'decimal_hours',
+          maxDigits: 4,
+        },
+      },
+    },
+  });
+  const raw = await ingest(app, record);
+  expect(raw).toMatchObject({
+    state: 'quarantined',
+    reason: 'malformed_payload',
+  });
+  expect(await ingest(app, structuredClone(record))).toEqual({
+    state: 'duplicate',
+    rawId: raw.rawId,
+  });
+  const { manualSleepCapture, ...payload } = record.payload;
+  expect(manualSleepCapture).toBeDefined();
+  expect(
+    await ingest(app, {
+      ...record,
+      connectorId: 'synthetic-device',
+      payload: {
+        ...payload,
+        value: {
+          kind: 'quantity',
+          originalValue: 8.5,
+          originalUnit: 'h',
+          manualSleepCaptures: [],
+        },
+      },
+    }),
+  ).toMatchObject({ state: 'quarantined', reason: 'malformed_payload' });
+  expect(
+    (
+      await withPerson(app, personId, (db) =>
+        db.query('SELECT id FROM health.fact WHERE event_key=$1', [
+          record.eventKey,
+        ]),
+      )
+    ).rowCount,
+  ).toBe(0);
+});
+
+test('unrelated generic metadata is retained in Raw', async () => {
+  const base = measurement({
+    externalRecordId: 'generic-measurement-metadata',
+    eventKey: 'generic-measurement-metadata',
+  });
+  const metadata = { profile: { id: 'synthetic' }, schemaVersion: 'weight-v1' };
+  const result = await ingest(app, {
+    ...base,
+    payload: { ...base.payload, ...metadata },
+  });
+  expect(result.state).toBe('imported');
+  const raw = await withPerson(app, personId, (db) =>
+    db.query('SELECT payload FROM source.raw_record WHERE id=$1', [
+      result.rawId,
+    ]),
+  );
+  expect(raw.rows[0]?.payload.payload).toMatchObject(metadata);
+});

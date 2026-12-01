@@ -1,4 +1,9 @@
 import type { Pool } from 'pg';
+import {
+  verifySleepPrecisionAudit,
+  type SleepPrecision,
+  type SleepPrecisionAudit,
+} from './sleep-precision.js';
 import { setLocalCapabilityRole } from './transaction.js';
 
 export type SleepFactRow = {
@@ -6,6 +11,7 @@ export type SleepFactRow = {
   value: unknown;
   effective: unknown;
   verification: string;
+  verification_revision?: string;
   epistemic: string;
   has_unresolved_conflict: boolean;
   supports: {
@@ -15,6 +21,7 @@ export type SleepFactRow = {
     version: number;
     transformation: string;
   }[];
+  precision?: SleepPrecision;
 };
 
 // The analytics and verification readers share the active support query.
@@ -55,24 +62,44 @@ export async function readCurrentSleepFacts(
     await db.query('BEGIN READ ONLY');
     await setLocalCapabilityRole(db, 'analytics');
     await db.query("SELECT set_config('app.person_id', $1, true)", [personId]);
-    const facts = await db.query<SleepFactRow>(
+    const result = await db.query<
+      SleepFactRow & { precision_audit?: SleepPrecisionAudit | null }
+    >(
       `SELECT f.id, f.value, f.effective, f.verification, f.epistemic,
+              f.verification_revision::text,
               EXISTS (
                 SELECT 1 FROM health.conflict c
                 WHERE c.person_id=f.person_id AND c.existing_fact_id=f.id
                   AND c.state='unresolved'
               ) AS has_unresolved_conflict,
-              COALESCE(support.items, '[]'::jsonb) AS supports
+              COALESCE(support.items, '[]'::jsonb) AS supports,
+              CASE WHEN e.precision_digest IS NOT NULL THEN jsonb_build_object(
+                'fromRevision', e.from_revision::text,
+                'revisionFingerprint', e.revision_fingerprint,
+                'policyVersion', e.policy_version,
+                'digest', encode(e.precision_digest, 'hex')
+              ) END AS precision_audit
        FROM health.fact f
        LEFT JOIN LATERAL (${activeSleepSupports}) support ON true
+       LEFT JOIN health.sleep_verification_event e
+         ON e.person_id=f.person_id AND e.fact_id=f.id
+         AND e.from_revision=f.verification_revision-1
        WHERE f.person_id=$1 AND f.concept_id='sleep_duration' AND f.state='current'
          AND f.effective->>'kind'='local_date'
          AND f.effective->>'value'>=$2 AND f.effective->>'value'<$3
        ORDER BY f.effective->>'value', f.id`,
       [personId, startDate, endDateExclusive],
     );
+    const rows = result.rows.map(({ precision_audit, ...row }) => ({
+      ...row,
+      precision: verifySleepPrecisionAudit(
+        row,
+        personId.toLowerCase(),
+        precision_audit,
+      ),
+    }));
     await db.query('COMMIT');
-    return facts.rows;
+    return rows;
   } catch (error) {
     try {
       await db.query('ROLLBACK');
