@@ -70,16 +70,16 @@ async function migrateAsOwner(...migrations: string[]) {
   }
 }
 
-async function runMigrateUpAsOwner() {
+async function runMigrateUpAsOwner(sessionOptions = '') {
   const url = new URL(process.env.DATABASE_URL!);
   const options = url.searchParams.get('options') ?? '';
   url.searchParams.set(
     'options',
-    `${options} -c role=phisys_test_migration_owner`.trim(),
+    `${options} -c role=phisys_test_migration_owner ${sessionOptions}`.trim(),
   );
   await promisify(execFile)(
     process.execPath,
-    [fileURLToPath(new URL('../src/migrate.ts', import.meta.url)), 'up'],
+    [fileURLToPath(new URL('../dist/migrate.js', import.meta.url)), 'up'],
     { env: { ...process.env, DATABASE_URL: url.toString() } },
   );
 }
@@ -359,11 +359,11 @@ describe('M1 PostgreSQL foundation', () => {
   const checkSleepConflictRepair = async ({
     historicalIndex,
     resolvedCurrentLink,
-    blockConflictTable = false,
+    lockTimeout,
   }: {
     historicalIndex: boolean;
     resolvedCurrentLink: boolean;
-    blockConflictTable?: boolean;
+    lockTimeout?: '100ms' | '0';
   }) => {
     const personId = uuidv7();
     const otherPerson = uuidv7();
@@ -508,29 +508,51 @@ describe('M1 PostgreSQL foundation', () => {
     });
     expect(before.journal).toHaveLength(1);
 
-    if (blockConflictTable) {
+    const timeoutOption =
+      lockTimeout === undefined ? '' : `-c lock_timeout=${lockTimeout}`;
+    if (lockTimeout !== undefined) {
       const reader = await pool.connect();
       try {
         await reader.query('BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');
         await reader.query("SET LOCAL lock_timeout = '1s'");
-        await reader.query('SELECT id FROM health.conflict WHERE id=$1', [
-          conflictId,
+        const blocker = await reader.query<{ pid: number }>(
+          'SELECT pg_backend_pid() AS pid FROM health.conflict WHERE id=$1',
+          [conflictId],
+        );
+        expect(blocker.rowCount).toBe(1);
+        const applicationName = `test-0005-${conflictId}`;
+        const statementTimeout = lockTimeout === '100ms' ? '1s' : '5s';
+        const [cliExit, lockWait] = await Promise.allSettled([
+          runMigrateUpAsOwner(
+            `${timeoutOption} -c application_name=${applicationName} -c statement_timeout=${statementTimeout}`,
+          ),
+          vi.waitFor(
+            async () => {
+              const waiting = await pool.query(
+                `SELECT 1 FROM pg_locks held
+                 JOIN pg_locks waiting USING (pid, locktype, mode)
+                 JOIN pg_stat_activity cli USING (pid)
+                 WHERE cli.application_name=$1 AND $2::int=ANY(pg_blocking_pids(cli.pid))
+                   AND held.locktype='relation' AND held.mode='AccessExclusiveLock'
+                   AND held.relation='health.fact'::regclass AND held.granted
+                   AND waiting.relation='health.conflict'::regclass AND NOT waiting.granted`,
+                [applicationName, blocker.rows[0]?.pid],
+              );
+              expect(
+                waiting.rowCount,
+                'CLI holds fact and waits for conflict',
+              ).toBe(1);
+            },
+            { interval: 5, timeout: 5000 },
+          ),
         ]);
-        for (const [lockTimeout, statementTimeout] of [
-          ['100ms', '1s'],
-          ['0', '5s'],
-        ]) {
-          await expect(
-            migrateAsOwner(
-              `SET lock_timeout = '${lockTimeout}'`,
-              `SET statement_timeout = '${statementTimeout}'`,
-              sleepConflictUp,
-            ),
-            `lock_timeout=${lockTimeout}`,
-          ).rejects.toMatchObject({ code: '55P03' });
-          expect(await readState(reader)).toEqual(before);
-          expect(await readIndex(reader)).toEqual(beforeIndex);
-        }
+        expect(cliExit).toMatchObject({
+          status: 'rejected',
+          reason: { code: 1, stderr: expect.stringContaining('55P03') },
+        });
+        if (lockWait.status === 'rejected') throw lockWait.reason;
+        expect(await readState(reader)).toEqual(before);
+        expect(await readIndex(reader)).toEqual(beforeIndex);
       } finally {
         try {
           await reader.query('ROLLBACK');
@@ -540,7 +562,7 @@ describe('M1 PostgreSQL foundation', () => {
       }
     }
 
-    await runMigrateUpAsOwner();
+    await runMigrateUpAsOwner(timeoutOption);
     const repaired = await readState();
     expect(repaired.links).toContainEqual({
       id: expect.stringMatching(
@@ -566,7 +588,7 @@ describe('M1 PostgreSQL foundation', () => {
     expect(repairedIndex.name).toBe(index);
     if (resolvedCurrentLink)
       expect(repairedIndex.comment).toEqual(expect.any(String));
-    await runMigrateUpAsOwner();
+    await runMigrateUpAsOwner(timeoutOption);
     expect(await readState()).toEqual(repaired);
     // xmin changes if another COMMENT rewrites the same catalog row.
     expect(await readIndex()).toEqual(repairedIndex);
@@ -611,13 +633,13 @@ describe('M1 PostgreSQL foundation', () => {
     checkSleepConflictRepair,
   );
 
-  test(
-    '0005 releases its fact lock when a conflict reader blocks migration and migrate up can retry',
-    () =>
+  test.each(['100ms', '0'] as const)(
+    '0005 releases its fact lock when migrate up waits for conflict with lock_timeout=%s and can retry',
+    (lockTimeout) =>
       checkSleepConflictRepair({
         historicalIndex: true,
         resolvedCurrentLink: true,
-        blockConflictTable: true,
+        lockTimeout,
       }),
     12_000,
   );
