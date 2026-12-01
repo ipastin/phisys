@@ -22,6 +22,7 @@ WITH missing AS (
       SELECT 1 FROM health.conflict linked
       WHERE linked.person_id = f.person_id AND linked.existing_fact_id = f.id
         AND linked.incoming_raw_id = c.incoming_raw_id AND linked.type = c.type
+        AND linked.state = 'unresolved'
     )
 ), attached AS (
   INSERT INTO health.conflict (id, person_id, event_key, existing_fact_id, incoming_raw_id, type)
@@ -43,5 +44,7 @@ WHERE EXISTS (
 DROP POLICY sleep_repair_link ON health.conflict;
 DROP POLICY sleep_repair_read ON health.conflict;
 DROP POLICY sleep_repair_fact ON health.fact;
+
+COMMENT ON INDEX health.sleep_open_conflict_event_idx IS '0005 v2: unresolved sleep links repaired';
 
 COMMIT;

@@ -16,8 +16,11 @@ const schemaSentinels = {
   '0003': "SELECT to_regclass('identity.person_owner') IS NOT NULL AS present",
   '0004':
     "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('health.sleep_verification_event') AND attname='precision_digest' AND NOT attisdropped) AS present",
+  // The original 0005 also created this index when a resolved link masked an open dispute.
   '0005':
-    "SELECT to_regclass('health.sleep_open_conflict_event_idx') IS NOT NULL AS present",
+    direction === 'down'
+      ? "SELECT to_regclass('health.sleep_open_conflict_event_idx') IS NOT NULL AS present"
+      : "SELECT coalesce(obj_description(to_regclass('health.sleep_open_conflict_event_idx'), 'pg_class'), '') = '0005 v2: unresolved sleep links repaired' AS present",
   // Forward-only ACL repair. An existing digest column does not identify its grantees.
   '0006': null,
 };
