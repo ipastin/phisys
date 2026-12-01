@@ -1,5 +1,10 @@
 BEGIN;
 
+-- Waiting for conflict can already block fact readers. Keep any shorter session limit.
+SELECT set_config('lock_timeout', '2s', true)
+FROM pg_catalog.pg_settings
+WHERE name = 'lock_timeout' AND (setting::integer = 0 OR setting::integer > 2000);
+
 -- Acquire the policy DDL locks in writer order before inspecting either table.
 LOCK TABLE health.fact, health.conflict IN ACCESS EXCLUSIVE MODE;
 CREATE INDEX IF NOT EXISTS sleep_open_conflict_event_idx ON health.conflict (person_id, event_key)

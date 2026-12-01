@@ -359,9 +359,11 @@ describe('M1 PostgreSQL foundation', () => {
   const checkSleepConflictRepair = async ({
     historicalIndex,
     resolvedCurrentLink,
+    blockConflictTable = false,
   }: {
     historicalIndex: boolean;
     resolvedCurrentLink: boolean;
+    blockConflictTable?: boolean;
   }) => {
     const personId = uuidv7();
     const otherPerson = uuidv7();
@@ -375,32 +377,32 @@ describe('M1 PostgreSQL foundation', () => {
     const conflictId = uuidv7();
     const eventKey = 'manual-sleep:2026-01-01';
 
-    const readState = async () => ({
+    const readState = async (db: Pick<Pool, 'query'> = pool) => ({
       links: (
-        await pool.query(
+        await db.query(
           `SELECT id, person_id, existing_fact_id, incoming_raw_id, type, state
              FROM health.conflict WHERE event_key=$1 AND person_id=ANY($2::uuid[]) ORDER BY id`,
           [eventKey, [personId, otherPerson]],
         )
       ).rows,
       facts: (
-        await pool.query(
+        await db.query(
           `SELECT id, origin_raw_id, verification, verification_revision::text AS revision
              FROM health.fact WHERE id=ANY($1::uuid[]) ORDER BY id`,
           [[priorFact, currentFact, otherFact]],
         )
       ).rows,
       journal: (
-        await pool.query(
+        await db.query(
           `SELECT to_jsonb(e) AS event FROM health.sleep_verification_event e
              WHERE fact_id=ANY($1::uuid[]) ORDER BY fact_id, from_revision`,
           [[priorFact, currentFact, otherFact]],
         )
       ).rows,
     });
-    const readIndex = async () =>
+    const readIndex = async (db: Pick<Pool, 'query'> = pool) =>
       (
-        await pool.query(`SELECT idx.name, description.description AS comment,
+        await db.query(`SELECT idx.name, idx.name::oid AS oid, description.description AS comment,
           description.xmin::text AS comment_version
           FROM (SELECT to_regclass('health.sleep_open_conflict_event_idx') AS name) idx
           LEFT JOIN pg_catalog.pg_description description ON description.objoid=idx.name
@@ -490,7 +492,8 @@ describe('M1 PostgreSQL foundation', () => {
     );
 
     const index = 'health.sleep_open_conflict_event_idx';
-    expect(await readIndex()).toEqual({
+    const beforeIndex = await readIndex();
+    expect(beforeIndex).toMatchObject({
       name: historicalIndex ? index : null,
       comment: null,
       comment_version: null,
@@ -504,6 +507,38 @@ describe('M1 PostgreSQL foundation', () => {
       revision: '6',
     });
     expect(before.journal).toHaveLength(1);
+
+    if (blockConflictTable) {
+      const reader = await pool.connect();
+      try {
+        await reader.query('BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY');
+        await reader.query("SET LOCAL lock_timeout = '1s'");
+        await reader.query('SELECT id FROM health.conflict WHERE id=$1', [
+          conflictId,
+        ]);
+        for (const [lockTimeout, statementTimeout] of [
+          ['100ms', '1s'],
+          ['0', '5s'],
+        ]) {
+          await expect(
+            migrateAsOwner(
+              `SET lock_timeout = '${lockTimeout}'`,
+              `SET statement_timeout = '${statementTimeout}'`,
+              sleepConflictUp,
+            ),
+            `lock_timeout=${lockTimeout}`,
+          ).rejects.toMatchObject({ code: '55P03' });
+          expect(await readState(reader)).toEqual(before);
+          expect(await readIndex(reader)).toEqual(beforeIndex);
+        }
+      } finally {
+        try {
+          await reader.query('ROLLBACK');
+        } finally {
+          reader.release(true);
+        }
+      }
+    }
 
     await runMigrateUpAsOwner();
     const repaired = await readState();
@@ -574,6 +609,17 @@ describe('M1 PostgreSQL foundation', () => {
   ])(
     'migrate up repairs a detached sleep disagreement $path',
     checkSleepConflictRepair,
+  );
+
+  test(
+    '0005 releases its fact lock when a conflict reader blocks migration and migrate up can retry',
+    () =>
+      checkSleepConflictRepair({
+        historicalIndex: true,
+        resolvedCurrentLink: true,
+        blockConflictTable: true,
+      }),
+    12_000,
   );
 
   test('migrate up repairs historical precision grants and rollback protects exact evidence', async () => {
